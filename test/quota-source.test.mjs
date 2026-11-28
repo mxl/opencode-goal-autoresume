@@ -49,3 +49,14 @@ test('loads the existing collector API only from a trusted absolute directory', 
     assert.equal((await createQuotaReadiness({ usagePath: '.' })).supported('go'), false)
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
+
+test('a stalled collector is bounded and treated as unknown', async () => {
+  let release
+  const adapter = await createQuotaReadiness({
+    config: { cliproxyapi: { enabled: true } },
+    collectors: { fetchClipProxy: () => new Promise(resolve => { release = resolve }) },
+    timeoutMs: 10,
+  })
+  assert.equal(await adapter.readiness({ source: 'codex' }), null)
+  release({ ok: true, accounts: [] })
+})

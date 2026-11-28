@@ -15,6 +15,14 @@ test('mixed escaped fallback quota wins over primary billing, with a scoped rese
   assert.equal(classifyError({ message: 'insufficient_quota; usage_limit_reached' }, {}, 1000), null)
 })
 
+test('the outer body envelope repeating a primary failure does not veto the fallback window', () => {
+  const message = 'insufficient_quota. Fallback to cliproxy/fixture-codex: {"type":"usage_limit_reached","resets_in_seconds":1}'
+  const body = JSON.stringify({ error: { message, type: 'insufficient_quota', code: 'insufficient_quota' } })
+  assert.deepEqual(classifyError({ type: 'provider.quota', message, response: { body } }, {}, 1000), { notBefore: 2000, source: 'codex' })
+  // A body-only envelope uses its nested message, not its `code` field, for the hard check.
+  assert.deepEqual(classifyError({ type: 'provider.quota', message: '', response: { body } }, {}, 1000), { notBefore: 2000, source: 'codex' })
+})
+
 test('recognizes fallback cooldown and limits without trusting primary retry times', () => {
   assert.deepEqual(classifyError({ type: 'provider.quota', retryAfterMs: 5, message: 'insufficient_quota. Fallback to cliproxy/gpt-x: {"type":"model_cooldown","reset_seconds":60}' }, {}, 1000), { notBefore: 61000, source: 'codex' })
   assert.deepEqual(classifyError({ message: 'Fallback to cliproxy/gpt-x: {"type":"usage_limit_reached","resets_in_seconds":120}' }, {}, 1000), { notBefore: 121000, source: 'codex' })

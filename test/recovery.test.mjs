@@ -242,3 +242,47 @@ test('historical pauses are reconciled page by page and need exact evidence', as
   assert.deepEqual([...r.entries.keys()], ['hit'])
   assert.equal(r.entries.get('hit').notBefore, null)
 })
+
+test('an accepted send is cancelled when the goal pauses again with a new revision', async () => {
+  const calls = []
+  const client = {
+    session: async () => ({ id: 's', location: { directory: '/p' }, time: {} }),
+    goal: async () => ({ id: 'g', status: 'paused', updatedAt: 1100 }),
+    active: async () => ({}),
+    resume: async () => calls.push('resume'),
+  }
+  const recovery = new Recovery({
+    client, clock: () => 10_000,
+    seed: [{ sessionID: 's', goalID: 'g', pauseAt: 1000, directory: '/p', notBefore: 0, state: 'sent' }],
+  })
+  await recovery.check()
+  assert.deepEqual(calls, [])
+  assert.equal(recovery.entries.size, 0)
+})
+
+test('operational logs describe queue and resume without provider text or prompts', async () => {
+  const logs = []
+  let now = 1000
+  const failure = 'usage_limit_reached raw provider secret'
+  const goal = { id: 'g', status: 'paused', updatedAt: 1000, reason: `The session failed: ${failure}` }
+  const client = {
+    session: async () => ({ id: 's', location: { directory: '/p' }, time: {} }),
+    goal: async () => goal,
+    active: async () => ({}),
+    resume: async () => {},
+  }
+  const recovery = new Recovery({
+    client, clock: () => now,
+    classifier: async () => ({ notBefore: 1000 }),
+    log: (level, event, fields) => logs.push({ level, event, ...fields }),
+  })
+  await recovery.event({ type: 'session.execution.failed', created: 1000, data: { sessionID: 's', error: { message: failure } } })
+  assert.deepEqual(logs.map(line => line.event), ['recovery.queued'])
+  now = 900
+  await recovery.check()
+  assert.deepEqual(logs.map(line => line.event), ['recovery.queued', 'recovery.waiting-schedule'])
+  now = 1000
+  await recovery.check()
+  assert.deepEqual(logs.map(line => line.event), ['recovery.queued', 'recovery.waiting-schedule', 'recovery.resume-intent', 'recovery.resume-accepted'])
+  assert.doesNotMatch(JSON.stringify(logs), /usage_limit|raw provider|prompt/)
+})

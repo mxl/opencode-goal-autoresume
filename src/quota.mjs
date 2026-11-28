@@ -19,6 +19,14 @@ function reset(text, error, occurredAt) {
   return times.length ? Math.max(...times) : null
 }
 
+function nestedMessage(body) {
+  if (!body || body.length > MAX_TEXT) return ''
+  let value
+  try { value = JSON.parse(body) } catch { return '' }
+  const message = value?.error?.message ?? value?.message
+  return typeof message === 'string' ? message : ''
+}
+
 // Input is untrusted: bound parsing and retain no provider content.
 export function classifyError(error, model, occurredAt) {
   if (!error || typeof error !== 'object') return null
@@ -26,14 +34,31 @@ export function classifyError(error, model, occurredAt) {
   const body = typeof error.response?.body === 'string' ? error.response.body : ''
   // Provider content is untrusted: look only at bounded head and tail, and keep nothing.
   const bounded = value => value.length <= MAX_TEXT ? value : `${value.slice(0, MAX_TEXT / 2)} ${value.slice(-MAX_TEXT / 2)}`
-  let text = bounded(`${bounded(message)} ${bounded(body)}`)
-  for (let i = 0; i < 3; i++) text = text.replace(/\\+(["'\\])/g, '$1')
-  const fallback = /fallback\s+to\s+[^\n]{0,512}?cliproxy\//i.exec(text)
-  if (fallback) {
+  const unescape = value => {
+    let result = value
+    for (let i = 0; i < 3; i++) result = result.replace(/\\+(["'\\])/g, '$1')
+    return result
+  }
+  const text = unescape(bounded(`${bounded(message)} ${bounded(body)}`))
+  // The fallback section must come from the provider message, not from the same message duplicated
+  // inside the HTTP body envelope. Otherwise primary `insufficient_quota` text after the nested
+  // fallback would veto a real resettable Codex window. If the message is empty (reviewer plugin
+  // evidence), use the message nested in the body instead of the whole envelope.
+  const candidates = []
+  if (message) candidates.push(message)
+  const nested = nestedMessage(body)
+  if (nested && nested !== message) candidates.push(nested)
+  if (!candidates.length && body) candidates.push(body)
+  for (const candidate of candidates) {
+    const source = unescape(bounded(candidate))
+    const fallback = /fallback\s+to\s+[^\n]{0,512}?cliproxy\//i.exec(source)
+    if (!fallback) continue
     const afterRoute = fallback.index + fallback[0].length
-    const nextRoute = /fallback\s+to\s+/i.exec(text.slice(afterRoute))
-    const section = text.slice(fallback.index, nextRoute ? afterRoute + nextRoute.index : undefined)
-    if (/usage_limit_reached|model_cooldown/i.test(section) && !HARD.test(section)) return { notBefore: reset(section, null, occurredAt), source: 'codex' }
+    const nextRoute = /fallback\s+to\s+/i.exec(source.slice(afterRoute))
+    const section = source.slice(fallback.index, nextRoute ? afterRoute + nextRoute.index : undefined)
+    if (/usage_limit_reached|model_cooldown/i.test(section) && !HARD.test(section)) {
+      return { notBefore: reset(section, null, occurredAt), source: 'codex' }
+    }
   }
   if (error.type === 'provider.auth' || HARD.test(text)) return null
   // A plain "429" or prose "rate limit" is not enough on its own. A status code qualifies only

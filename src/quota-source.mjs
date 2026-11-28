@@ -3,9 +3,10 @@ import { isAbsolute, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const MAX_AGE = 120_000
+const DEFAULT_TIMEOUT = 2_000
 
 // Load only from an explicitly trusted absolute path, never from cwd or package resolution.
-export async function createQuotaReadiness({ usagePath = join(homedir(), 'projects/opencode-usage'), config, collectors, clock = Date.now, maxAge = MAX_AGE } = {}) {
+export async function createQuotaReadiness({ usagePath = join(homedir(), 'projects/opencode-usage'), config, collectors, clock = Date.now, maxAge = MAX_AGE, timeoutMs = DEFAULT_TIMEOUT } = {}) {
   if (!collectors) {
     try {
       if (!isAbsolute(usagePath)) throw new Error('Invalid usage path')
@@ -24,7 +25,7 @@ export async function createQuotaReadiness({ usagePath = join(homedir(), 'projec
     if (!supported(source)) return null
     try {
       const started = clock()
-      const result = await (source === 'go' ? collectors.fetchGo() : collectors.fetchClipProxy())
+      const result = await withTimeout(() => source === 'go' ? collectors.fetchGo() : collectors.fetchClipProxy(), timeoutMs)
       const now = clock()
       if (!Number.isFinite(started) || !Number.isFinite(now) || now < started || now - started > maxAge || !result?.ok) return null
       if (source === 'go') {
@@ -47,4 +48,13 @@ export async function createQuotaReadiness({ usagePath = join(homedir(), 'projec
     } catch { return null }
   }
   return { readiness, supported }
+}
+
+// A hung or slow collector must not hold every recovery check; the caller treats it as unknown.
+function withTimeout(run, timeoutMs) {
+  let timer
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('Collector timeout')), timeoutMs)
+  })
+  return Promise.race([Promise.resolve().then(run), timeout]).finally(() => clearTimeout(timer))
 }
