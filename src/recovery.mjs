@@ -9,8 +9,8 @@ const MAX_FAILURES = 64, FAILURE_TTL = 10 * 60_000
 const MAX_MESSAGE_PAGES = 20
 
 export class Recovery {
-  constructor({ client, classifier = defaultClassifier, evidence, readiness, quota, clock = Date.now, seed = [], write = async () => {}, log = () => {} }) {
-    Object.assign(this, { client, classifier, evidence, readiness, quota, clock, write, log })
+  constructor({ client, classifier = defaultClassifier, evidence, readiness, quota, clock = Date.now, seed = [], write = async () => {}, log = () => {}, signal }) {
+    Object.assign(this, { client, classifier, evidence, readiness, quota, clock, write, log, signal })
     this.entries = new Map(seed.map(e => [e.sessionID, { ...e }]))
     this.failures = new Map(); this.locks = new Set(); this.active = new Set(); this.writes = Promise.resolve()
     this.cycles = 0; this.noted = new Set()
@@ -268,6 +268,10 @@ export class Recovery {
         if (again.status === 'hold') this.note(`hold:${id}:${entry.pauseAt}:${again.reason}`, 'recovery.waiting-hold', { ...fields, reason: again.reason })
         return
       }
+      // The second guard awaits several HTTP reads, and a concurrent event can cancel or replace the record
+      // meanwhile. Re-check identity right before the POST so a removed entry is never dispatched.
+      if (this.entries.get(id) !== next) return
+      if (this.signal?.aborted) return
       try {
         await this.client.resume(id)
       } catch {

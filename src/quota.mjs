@@ -85,7 +85,7 @@ export function classifyError(error, model, occurredAt) {
   }
   if (HARD.test(text)) return null
   const typed = TYPES.has(error.type)
-  const confirmed = CONFIRMED.test(text)
+  const confirmed = CONFIRMED.test(text) || error.type === 'GoUsageLimitError'
   // A generic rate-limit type is the native bucket for any otherwise-unmatched 429, and a transient 429 with
   // only a Retry-After hint is normal throttling. Neither is proof of a resettable window: the provider must
   // name a limit, or the error must be an explicit resettable window type.
@@ -94,7 +94,11 @@ export function classifyError(error, model, occurredAt) {
   if (status === 402 && !WINDOW_TYPES.has(error.type) && !(typed && confirmed)) return null
   const provider = typeof model?.providerID === 'string' ? model.providerID : ''
   const id = typeof model?.modelID === 'string' ? model.modelID : typeof model?.id === 'string' ? model.id : ''
-  const source = error.type === 'provider.go-limit' || provider === 'opencode-go' ? 'go' : (provider === 'cliproxy' || /^cliproxy\//i.test(id)) ? 'codex' : undefined
+  // Only structural error codes qualify as Go evidence, not incidental mentions in diagnostic prose.
+  let parsed
+  try { parsed = JSON.parse(body) } catch {}
+  const goCode = [error.type, error.code, parsed?.type, parsed?.code, parsed?.error?.type, parsed?.error?.code].includes('GoUsageLimitError')
+  const source = error.type === 'provider.go-limit' || goCode || provider === 'opencode-go' || /(?:^|\/)opencode-go\//i.test(id) ? 'go' : (provider === 'cliproxy' || /^cliproxy\//i.test(id)) ? 'codex' : undefined
   return { notBefore: reset(text, error, occurredAt), ...(source ? { source } : {}) }
 }
 

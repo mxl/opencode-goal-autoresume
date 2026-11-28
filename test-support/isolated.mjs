@@ -209,15 +209,16 @@ export function createCollectors() {
     formatter: false,
     lsp: false,
     model: 'fixture/fixture-model',
-    provider: {
+    providers: {
       fixture: {
         name: 'Fixture provider',
-        npm: '@ai-sdk/openai-compatible',
-        options: { baseURL: inferenceURL, apiKey: 'fixture-only' },
+        package: '@opencode/ai/providers/openai-compatible',
+        settings: { baseURL: inferenceURL, apiKey: 'fixture-only' },
         models: {
           'fixture-model': {
             name: 'Fixture model',
-            tool_call: true,
+            capabilities: { tools: true },
+            variants: [{ id: 'fixture-variant', settings: {} }],
             limit: { context: 100000, output: 10000 },
           },
         },
@@ -302,7 +303,7 @@ export function createCollectors() {
   const api = {
     request,
     async create(title) {
-      const { data } = await request('/api/session', { method: 'POST', body: { title, location: { directory: work } } })
+      const { data } = await request('/api/session', { method: 'POST', body: { title, location: { directory: work }, model: { providerID: 'fixture', id: 'fixture-model', variant: 'fixture-variant' } } })
       return { id: data.id, directory: data.location.directory, title }
     },
     async command(session, name, text) {

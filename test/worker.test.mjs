@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
-import { acquireLease, attachClient, leasePath, parseOptions, runWorker } from '../src/worker.mjs'
+import { acquireLease, attachClient, leasePath, main, parseOptions, runWorker } from '../src/worker.mjs'
 import { REVIEWER_PAUSE_REASON } from '../src/reviewer.mjs'
 
 async function tempdir(prefix) { return mkdtemp(join(tmpdir(), prefix)) }
@@ -48,6 +48,55 @@ test('a shutdown lets an in-flight durable write settle', async () => {
   assert.equal(settled, true)
 })
 
+test('a blocked startup crawl does not delay dispatch or the live event stream', async () => {
+  const controller = new AbortController()
+  const seen = []
+  let releaseCrawl
+  const crawlGate = new Promise(resolve => { releaseCrawl = resolve })
+  const recovery = {
+    async check() { seen.push('check') },
+    async reconcile() { seen.push('reconcile-start'); await crawlGate; seen.push('reconcile-end') },
+    async event(event) { seen.push(event.type) },
+  }
+  const client = { async *events() { await delay(30); yield { type: 'live' }; controller.abort() } }
+  const run = runWorker({ client, recovery, signal: controller.signal, interval: 10_000, catchUpInterval: 10_000 })
+  await delay(20)
+  assert.ok(seen.includes('check'), 'the first dispatch pass ran while the crawl was still blocked')
+  assert.ok(!seen.includes('reconcile-end'), 'the crawl is still in flight')
+  await delay(50)
+  assert.ok(seen.includes('live'), 'the live event stream was consumed without waiting for the crawl')
+  releaseCrawl()
+  await run
+  assert.ok(seen.includes('reconcile-end'), 'the blocked crawl was not abandoned; it settles once')
+})
+
+test('a startup crawl that fails does not stop dispatch or the stream', async () => {
+  const controller = new AbortController()
+  const seen = []
+  const recovery = {
+    async check() { seen.push('check') },
+    async reconcile() { throw new Error('crawl failed') },
+    async event(event) { seen.push(event.type) },
+  }
+  const client = { async *events() { await delay(20); yield { type: 'live' }; controller.abort() } }
+  await runWorker({ client, recovery, signal: controller.signal, interval: 10_000, catchUpInterval: 10_000 })
+  assert.deepEqual(seen, ['check', 'live'])
+})
+
+test('a shutdown waits for the startup crawl it is leaving behind', async () => {
+  const controller = new AbortController()
+  let done = false
+  const recovery = {
+    async check() {},
+    async reconcile() { await delay(40); done = true },
+    async event() {},
+    async settle() {},
+  }
+  const client = { async *events() { await delay(5); controller.abort() } }
+  await runWorker({ client, recovery, signal: controller.signal, interval: 10_000, catchUpInterval: 10_000 })
+  assert.equal(done, true, 'no detached crawl survives shutdown')
+})
+
 test('reconnect rebinds reviewer evidence to the current client', async () => {
   const requests = []
   const make = id => ({
@@ -64,6 +113,47 @@ test('reconnect rebinds reviewer evidence to the current client', async () => {
   attachClient(recovery, { client: make('second') })
   assert.deepEqual(await recovery.evidence({ session, goal }), { notBefore: 20 })
   assert.deepEqual(requests.map(item => item.id), ['first', 'second'])
+})
+
+test('an unexpected lease-holder exit aborts the run instead of continuing unprotected', { skip: process.platform !== 'darwin' }, async () => {
+  const dir = await tempdir('goal-lease-death-')
+  const file = join(dir, 'worker.lock')
+  try {
+    const holder = await acquireLease({ file })
+    assert.ok(holder.release)
+    let aborted = false
+    const onLost = () => { aborted = true }
+    holder.onLost(onLost)
+    holder.child.kill('SIGKILL')
+    for (let attempt = 0; attempt < 100 && !aborted; attempt++) await delay(20)
+    assert.equal(aborted, true, 'holder death is observed')
+    // An intentional release is not a lost lease.
+    const second = await acquireLease({ file })
+    let lost = false
+    second.onLost(() => { lost = true })
+    second.release()
+    await delay(150)
+    assert.equal(lost, false)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('lease loss during discovery stops the worker with an error', async () => {
+  let lose, finishDiscovery, beganDiscovery
+  const started = new Promise(resolve => { beganDiscovery = resolve })
+  const holder = { onLost(callback) { lose = callback }, release() {} }
+  const run = main({
+    leaseFactory: async () => holder,
+    store: { read: async () => [], write: async () => {} },
+    quota: { supported: () => false },
+    discover: () => { beganDiscovery(); return new Promise(resolve => { finishDiscovery = resolve }) },
+    log: () => {},
+  })
+  await started
+  lose()
+  finishDiscovery({})
+  assert.equal((await run).reason, 'lease-lost')
 })
 
 test('the single-owner lease excludes a second process and is released on holder exit', { skip: process.platform !== 'darwin' }, async () => {

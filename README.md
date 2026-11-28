@@ -97,12 +97,12 @@ Useful flags:
 - `--usage <absolute-path>` — optional `opencode-usage` checkout.
 - `--state <absolute-path>` — queue directory (default `$XDG_STATE_HOME/opencode-goal-autoresume`).
 - `--interval <ms>` — dispatch check interval (default 30000). Do not lower this for production.
-- `--catch-up-interval <ms>` — full historical catch-up interval (default 300000). The light dispatch pass never waits behind it.
+- `--catch-up-interval <ms>` — full historical catch-up interval (default 300000). The light dispatch pass, live event stream and startup never wait behind it.
 - `--quota-timeout <ms>` — bound for one collector read (default 2000).
 
 Stop with Ctrl-C or SIGTERM. The queue is durable; a stopped worker resumes the same queue on the next start, and a shutdown waits for an in-flight durable write.
 
-Only one worker may own the queue. The worker takes a kernel lease at `$XDG_STATE_HOME/opencode-goal-autoresume/worker.lock` with `/usr/bin/lockf -k -t 0`; the lock is released when the process exits, so there is no stale lock to clean up. The path is independent of `--state`, so a second manual run or a launchd start while another worker is alive logs `worker.already-running` and exits cleanly instead of resuming the same goal twice.
+Only one worker may own the queue. The worker takes a kernel lease at `$XDG_STATE_HOME/opencode-goal-autoresume/worker.lock` with `/usr/bin/lockf -k -t 0`; the lock is released when the process exits, so there is no stale lock to clean up. The path is independent of `--state`, so a second manual run or a launchd start while another worker is alive logs `worker.already-running` and exits cleanly instead of resuming the same goal twice. If the lease holder itself dies unexpectedly, the worker logs `worker.lease-lost`, stops discovery and dispatch, and exits with a non-zero code rather than continuing unprotected.
 
 ## 5. Install the LaunchAgent manually
 
@@ -163,6 +163,7 @@ Useful lines:
 - `recovery.expired` — the seven-day unknown-reset horizon was reached.
 - `recovery.cancelled` — `archived`, `deleted`, `progress`, `moved`, `cleared`, `replaced`, `pause-changed` or `finished`.
 - `worker.already-running` — another worker owns the lease.
+- `worker.lease-lost` — the lease holder died unexpectedly; the worker stops instead of dispatching unprotected.
 - `worker.open-code-unavailable`, `worker.reconnected` — service availability.
 
 The durable queue is `queue.json` in the state directory and contains only session ID, goal ID, pause timestamp, directory, reset/schedule fields, attempt state and an optional quota source. It never contains objectives, prompts or provider responses. In-memory correlation evidence for live events is bounded by count and age; nothing raw is written to disk.
@@ -171,7 +172,7 @@ There are no system or external notifications.
 
 ## Behaviour and limits
 
-- Resume is the native `goal resume` in the original session. The background process does not choose an agent, model, variant or fallback provider.
+- Resume is the native `goal resume` in the original session. The background process does not choose an agent, model, variant or fallback provider; the isolated scenario starts the goal on a non-default fixture variant and asserts the final session keeps that exact provider, model and variant.
 - Main-session quota failures are correlated with the exact goal pause reason and timestamp. Reviewer-only failures require the plugin's signal bound to the same goal ID and paused revision.
 - A payment, authentication, context, policy or generic 429 failure is not scheduled as a quota wait.
 - Manual user pauses, `/goal clear`, archived sessions, replacement goals and already-running sessions cancel pending work. OpenCode 2.4.2 has no compare-and-set resume command, so a small race remains between the final read and the command; per-session serialization and fresh reads reduce it but cannot remove it.

@@ -234,6 +234,39 @@ test('a staged revert is a user hold: no resume, and the entry stays queued', as
   assert.equal(r.entries.size, 1)
 })
 
+test('cancellation during the final HTTP reads prevents the POST', async () => {
+  const e = env({ options: { readiness: async () => true } })
+  let release, reading
+  const started = new Promise(resolve => { reading = resolve })
+  const gate = new Promise(resolve => { release = resolve })
+  let reads = 0
+  e.options.client.active = async () => { if (++reads === 2) { reading(); await gate }; return {} }
+  const r = new Recovery({ ...e.options, seed: [{ ...e.entry, seriesAt: e.now, nextAt: e.now }] })
+  const check = r.check()
+  await started
+  await r.event({ type: 'session.archived', data: { sessionID: 's' } })
+  release()
+  await check
+  assert.deepEqual(e.calls, [])
+})
+
+test('abort during the final HTTP reads prevents the POST', async () => {
+  const e = env({ options: { readiness: async () => true } })
+  const controller = new AbortController()
+  let release, reading
+  const started = new Promise(resolve => { reading = resolve })
+  const gate = new Promise(resolve => { release = resolve })
+  let reads = 0
+  e.options.client.active = async () => { if (++reads === 2) { reading(); await gate }; return {} }
+  const r = new Recovery({ ...e.options, signal: controller.signal, seed: [{ ...e.entry, seriesAt: e.now, nextAt: e.now }] })
+  const check = r.check()
+  await started
+  controller.abort()
+  release()
+  await check
+  assert.deepEqual(e.calls, [])
+})
+
 test('an archive that lands during the intent write is caught by the post-intent guard', async () => {
   const e = env({ options: { readiness: async () => true } })
   let archived = false

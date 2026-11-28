@@ -78,17 +78,21 @@ export async function acquireLease({ file = leasePath(), lockf = LOCKF } = {}) {
     try { child.kill('SIGKILL') } catch { /* already gone */ }
     return { unavailable: ready.reason, stderr: stderr ? 'lease stderr present' : '' }
   }
-  let released = false
+  let released = false, lost = false
+  const listeners = new Set()
+  const notifyLost = () => { if (!released) { lost = true; for (const listener of listeners) listener() } }
+  child.once('exit', notifyLost)
+  child.once('error', notifyLost)
+  const onLost = listener => { listeners.add(listener); if (lost) listener() }
   const release = () => {
     if (released) return
     released = true
     try { child.stdin.end() } catch { /* already closed */ }
-    try { child.kill('SIGTERM') } catch { /* already gone */ }
   }
   // A parent death closes the pipe, the holder sees EOF and exits, and the kernel drops the lock.
   child.unref()
   child.stdout.resume()
-  return { release, child }
+  return { release, child, onLost }
 }
 
 /**
@@ -103,20 +107,19 @@ export async function runWorker({ client, recovery, signal, interval = 30_000, c
   // A light dispatch pass never waits for the full crawl: the crawl is slow and optional, while a ready
   // goal must launch on the same tick regardless. Both use per-session locks and serialize their writes.
   const tick = async () => {
-    if (running) return
+    if (running || signal?.aborted) return
     running = true
     try { await recovery.check() } catch { log('error', 'worker.check-failed') } finally { running = false }
   }
   const catchUp = async () => {
-    if (!reconcile || checking) return
+    if (!reconcile || checking || signal?.aborted) return
     checking = true
     try { await recovery.reconcile(); lastCatchUp = Date.now() } catch { log('error', 'worker.reconcile-failed') } finally { checking = false }
   }
   log('info', 'worker.started', { interval })
-  await tick()
-  await catchUp()
-  const timer = setInterval(tick, interval)
-  const catchUpTimer = reconcile ? setInterval(() => { void catchUp() }, catchUpInterval) : undefined
+  let tickTask = tick(), catchUpTask = catchUp()
+  const timer = setInterval(() => { if (!running) tickTask = tick() }, interval)
+  const catchUpTimer = reconcile ? setInterval(() => { if (!checking) catchUpTask = catchUp() }, catchUpInterval) : undefined
   catchUpTimer?.unref?.()
   try {
     for await (const event of client.events({ signal })) {
@@ -126,7 +129,8 @@ export async function runWorker({ client, recovery, signal, interval = 30_000, c
   } finally {
     clearInterval(timer)
     if (catchUpTimer) clearInterval(catchUpTimer)
-    // Let a detached in-flight write or command settle so a restart sees a consistent queue.
+    // Drain the startup/interval tasks before releasing the process lease.
+    await Promise.allSettled([tickTask, catchUpTask])
     await recovery.settle?.().catch(() => {})
     log('info', 'worker.stopped', { caughtUpAt: Number.isFinite(lastCatchUp) ? lastCatchUp : null })
   }
@@ -136,11 +140,11 @@ export async function runWorker({ client, recovery, signal, interval = 30_000, c
  * Long-lived process that follows the shared local OpenCode service. Reconnect creates a fresh
  * client and evidence reader; the durable queue is seeded from disk on first initialization.
  */
-export async function main({ signal, discover = OpenCode.discover, lease = true, ...options } = {}) {
+export async function main({ signal, discover = OpenCode.discover, lease = true, leaseFactory = acquireLease, ...options } = {}) {
   const log = options.log ?? createLogger()
   let holder
   if (lease) {
-    holder = await acquireLease({ file: options.leaseFile })
+    holder = await leaseFactory({ file: options.leaseFile })
     if (holder.unavailable) {
       // Another live instance owning the queue is normal. Anything else is a real error, not a reason to
       // run without mutual exclusion.
@@ -149,6 +153,10 @@ export async function main({ signal, discover = OpenCode.discover, lease = true,
       return { reason: holder.unavailable }
     }
   }
+  const leaseController = new AbortController()
+  let leaseLost = false
+  holder?.onLost(() => { leaseLost = true; leaseController.abort(); log('error', 'worker.lease-lost') })
+  const runSignal = signal ? AbortSignal.any([signal, leaseController.signal]) : leaseController.signal
   try {
     const store = options.store ?? await createStore(options.stateDirectory)
     let recovery, initialized
@@ -162,6 +170,7 @@ export async function main({ signal, discover = OpenCode.discover, lease = true,
         })
         return new Recovery({
           ...options,
+          signal: runSignal,
           log,
           client,
           quota,
@@ -173,7 +182,7 @@ export async function main({ signal, discover = OpenCode.discover, lease = true,
       return initialized
     }
     let connected = false
-    while (!signal?.aborted) {
+    while (!runSignal.aborted) {
       try {
         if (recovery) {
           attachClient(recovery, { client: await discover(), evidence: options.evidence })
@@ -181,17 +190,18 @@ export async function main({ signal, discover = OpenCode.discover, lease = true,
         } else {
           recovery = await initialize()
         }
+        if (runSignal.aborted) break
         connected = true
-        await runWorker({ client: recovery.client, recovery, signal, interval: options.interval, catchUpInterval: options.catchUpInterval, log })
+        await runWorker({ client: recovery.client, recovery, signal: runSignal, interval: options.interval, catchUpInterval: options.catchUpInterval, log })
       } catch {
         if (!recovery) initialized = undefined
-        if (!signal?.aborted) log('error', 'worker.open-code-unavailable')
+        if (!runSignal.aborted) log('error', 'worker.open-code-unavailable')
       }
-      if (!signal?.aborted) {
-        await delay(options.reconnectDelay ?? 5000, undefined, { signal }).catch(() => {})
+      if (!runSignal.aborted) {
+        await delay(options.reconnectDelay ?? 5000, undefined, { signal: runSignal }).catch(() => {})
       }
     }
-    return { connected }
+    return { connected, ...(leaseLost ? { done: false, reason: 'lease-lost' } : {}) }
   } finally {
     holder?.release?.()
   }

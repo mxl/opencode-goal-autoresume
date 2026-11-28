@@ -109,6 +109,7 @@ test('isolated OpenCode 2.4.2 resumes every ready native goal after the tested q
         model: await app.api.model(sessions[key]),
       }
       assert.equal(initial[key].sessionID, sessions[key].id)
+      assert.deepEqual(initial[key].model, { providerID: 'fixture', id: 'fixture-model', variant: 'fixture-variant' })
     }
     assert.equal(initial.E2E_MANUAL.objective, 'E2E_MANUAL objective')
 

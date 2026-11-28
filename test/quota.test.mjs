@@ -101,6 +101,14 @@ test('random or hostile payloads stay bounded and produce only classification', 
   assert.equal(classifyError('Rate limit reached 429', {}, 0), null)
 })
 
+test('Go source requires an exact code or route, not a diagnostic echo', () => {
+  assert.deepEqual(classifyError({ type: 'provider.quota', response: { body: '{"error":{"code":"GoUsageLimitError"}}' } }, {}, 1000), { notBefore: null, source: 'go' })
+  assert.deepEqual(classifyError({ type: 'GoUsageLimitError', message: '' }, {}, 1000), { notBefore: null, source: 'go' })
+  assert.deepEqual(classifyError({ message: 'usage_limit_reached' }, { providerID: 'litellm', id: 'opencode-go/model' }, 1000), { notBefore: null, source: 'go' })
+  assert.deepEqual(classifyError({ message: 'usage_limit_reached; diagnostic: GoUsageLimitError' }, {}, 1000), { notBefore: null })
+  assert.equal(classifyError({ type: 'provider.auth', status: 401, response: { body: '{"error":{"code":"GoUsageLimitError"}}' } }, {}, 1000), null)
+})
+
 test('direct Codex model and Go errors retain their source', async () => {
   const model = { providerID: 'litellm', modelID: 'cliproxy/gpt-x' }
   const messages = { data: [{ type: 'idle' }, { type: 'assistant', model, error: { type: 'provider.rate-limit', message: 'usage limit reached' }, time: { completed: 1000 } }] }
