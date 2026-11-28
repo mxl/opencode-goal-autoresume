@@ -1,7 +1,7 @@
 import { createServer } from 'node:http'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -132,7 +132,20 @@ function createQuota() {
     const url = new URL(req.url, 'http://local')
     res.writeHead(200, { 'content-type': 'application/json' })
     if (url.pathname === '/cliproxy') {
-      if (!clipReady) return res.end(JSON.stringify({ ok: false }))
+      // A fresh, readable, blocked status: the route is configured but has no quota window yet. This is
+      // positive proof of a block, unlike an unreadable collector, so the worker waits for the release.
+      if (!clipReady) return res.end(JSON.stringify({
+        ok: true,
+        accounts: [{
+          source: 'live',
+          observedAt: new Date().toISOString(),
+          disabled: false,
+          blocked: false,
+          cooldowns: 0,
+          usageLimited: true,
+          windows: [{ left: 0 }],
+        }],
+      }))
       return res.end(JSON.stringify({
         ok: true,
         accounts: [{
@@ -215,7 +228,11 @@ export function createCollectors() {
   const port = 41000 + Math.floor(Math.random() * 4000)
   const base = `http://127.0.0.1:${port}`
   const environment = {
-    ...process.env,
+    // A deliberately minimal environment: OS basics only, plus the isolated roots and fixture values. Real
+    // provider credentials, OPENCODE_* settings, SSH agent/socket and MCP configuration never leak in.
+    PATH: process.env.PATH ?? '/usr/bin:/bin:/usr/sbin:/sbin',
+    TMPDIR: process.env.TMPDIR ?? tmpdir(),
+    LANG: process.env.LANG ?? 'en_US.UTF-8',
     HOME: home,
     XDG_CONFIG_HOME: config,
     XDG_DATA_HOME: data,
@@ -223,7 +240,6 @@ export function createCollectors() {
     XDG_CACHE_HOME: cache,
     OPENCODE_PASSWORD: PASSWORD,
   }
-  delete environment.OPENCODE_CONFIG
   const child = spawn(executable, ['serve', '--hostname', '127.0.0.1', '--port', String(port)], {
     env: environment,
     cwd: work,
@@ -337,7 +353,7 @@ export function createCollectors() {
   }
 }
 
-export async function waitFor(check, { label, timeout = 15_000, interval = 100 } = {}) {
+export async function waitFor(check, { label, timeout = 15_000, interval = 100, debug } = {}) {
   const deadline = Date.now() + timeout
   let last
   while (Date.now() < deadline) {
@@ -348,5 +364,6 @@ export async function waitFor(check, { label, timeout = 15_000, interval = 100 }
     await delay(interval)
   }
   const detail = last instanceof Error ? last.message : ''
-  throw new Error(`Timed out waiting for ${label}${detail ? `: ${detail}` : ''}`)
+  const extra = debug ? ` ${JSON.stringify(await Promise.all(debug.map(async file => { try { return (await readFile(file, 'utf8')).slice(-400) } catch { return 'unreadable' } })))}` : ''
+  throw new Error(`Timed out waiting for ${label}${detail ? `: ${detail}` : ''}${extra}`)
 }

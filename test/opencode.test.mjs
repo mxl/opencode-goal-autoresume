@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { OpenCode } from '../src/opencode.mjs'
+import { EVENT_TYPES, OpenCode } from '../src/opencode.mjs'
 
 test('native V2 calls use authentication, explicit goal location and command', async () => {
   const requests = []
@@ -22,7 +22,7 @@ test('native V2 calls use authentication, explicit goal location and command', a
   assert.equal(requests[0][1].headers.authorization, `Basic ${Buffer.from('opencode:secret').toString('base64')}`)
 })
 
-test('SSE parses split frames, comments and both native event types', async () => {
+test('SSE parses split frames, comments and subscribed native event types', async () => {
   const chunks = [': keepalive\r\ndata: {"type":"session.exec', 'ution.failed","data":{"sessionID":"s"}}\r\n\r\ndata: {"type":"rpc.opencode.goal.changed",', '"data":{"sessionID":"s"}}\n\n']
   let request
   const fetch = async (url, init) => {
@@ -33,6 +33,7 @@ test('SSE parses split frames, comments and both native event types', async () =
   const events = []
   for await (const event of client.events()) events.push(event.type)
   assert.deepEqual(events, ['session.execution.failed', 'rpc.opencode.goal.changed'])
-  assert.deepEqual(request[0].searchParams.getAll('types'), ['session.execution.failed', 'rpc.opencode.goal.changed'])
+  assert.deepEqual(request[0].searchParams.getAll('types'), EVENT_TYPES)
+  for (const type of ['session.archived', 'session.deleted', 'session.step.ended']) assert.ok(EVENT_TYPES.includes(type))
   assert.ok(request[1].headers.authorization)
 })

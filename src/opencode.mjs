@@ -3,6 +3,14 @@ import { constants } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
+export const EVENT_TYPES = [
+  'session.execution.failed',
+  'rpc.opencode.goal.changed',
+  'session.archived',
+  'session.deleted',
+  'session.step.ended',
+]
+
 export const registrationPath = () => join(process.env.XDG_STATE_HOME ?? join(homedir(), '.local', 'state'), 'opencode', 'service.json')
 
 export class OpenCode {
@@ -45,11 +53,19 @@ export class OpenCode {
     return (await this.request('/api/rpc/opencode.goal/get', { method: 'POST', query: { 'location[directory]': directory }, body: { input: { sessionID: id } } })).output
   }
   async sessions(cursor) { return this.request('/api/session', { query: cursor ? { cursor } : { archived: 'false', order: 'desc', limit: '100' } }) }
-  async messages(id) { return this.request(`/api/session/${encodeURIComponent(id)}/message`, { query: { limit: '10', order: 'desc' } }) }
+  // Assistant-only pages reduce prompt exposure and let the caller recover the failing model. `order` is only
+  // valid on the first page; later pages follow the opaque cursor with the same filter.
+  async messages(id, { cursor, type, order = 'desc', limit = 200 } = {}) {
+    const query = { limit: String(limit), ...(type ? { type } : {}) }
+    if (cursor) query.cursor = cursor
+    else query.order = order
+    return this.request(`/api/session/${encodeURIComponent(id)}/message`, { query })
+  }
   async resume(id) { return this.request(`/api/session/${encodeURIComponent(id)}/command`, { method: 'POST', body: { name: 'goal', text: 'resume' } }) }
   async *events({ signal } = {}) {
     const url = new URL('/api/event', this.url)
-    for (const type of ['session.execution.failed', 'rpc.opencode.goal.changed']) url.searchParams.append('types', type)
+    // Execution failures and goal changes create/refresh a pause; archive, deletion and a real step end it.
+    for (const type of EVENT_TYPES) url.searchParams.append('types', type)
     const response = await this.fetch(url, { headers: this.headers, signal, redirect: 'error' })
     if (!response.ok || !response.body) throw new Error(`OpenCode event HTTP ${response.status}`)
     const reader = response.body.getReader()

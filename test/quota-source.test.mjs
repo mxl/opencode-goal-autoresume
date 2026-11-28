@@ -50,6 +50,43 @@ test('loads the existing collector API only from a trusted absolute directory', 
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
+test('an account status that is not usable is never positive proof', async () => {
+  for (const status of ['error', 'unavailable', 'invalid', 'expired', 'revoked', 'disabled', 'unauthorized', 'error: token expired']) {
+    const adapter = await make(null, { ok: true, accounts: [account({ status }), account({ status: 'ok', windows: [{ left: 0 }] })] })
+    // The first account is skipped, so no routable account remains and the result is a known block, not readiness.
+    assert.equal(await adapter.readiness({ source: 'codex' }), false, status)
+  }
+  for (const status of ['ok', 'active', 'ready', '']) {
+    const adapter = await make(null, { ok: true, accounts: [account({ status })] })
+    assert.equal(await adapter.readiness({ source: 'codex' }), true, status || '(empty)')
+  }
+})
+
+test('concurrent readiness reads share one in-flight request per source', async () => {
+  let goFetches = 0, codexFetches = 0
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const adapter = await createQuotaReadiness({
+    clock: () => now,
+    config: { opencodeGo: { enabled: true }, cliproxyapi: { enabled: true } },
+    collectors: {
+      fetchGo: async () => { goFetches++; await gate; return { ok: true, rolling: { left: 20, limited: false }, weekly: { left: 20, limited: false }, monthly: { left: 20, limited: false } } },
+      fetchClipProxy: async () => { codexFetches++; await gate; return { ok: true, accounts: [account()] } },
+    },
+  })
+  const pending = [
+    adapter.readiness({ source: 'codex' }), adapter.readiness({ source: 'codex' }), adapter.readiness({ source: 'codex' }),
+    adapter.readiness({ source: 'go' }), adapter.readiness({ source: 'go' }),
+  ]
+  release()
+  assert.deepEqual(await Promise.all(pending), [true, true, true, true, true])
+  assert.equal(codexFetches, 1)
+  assert.equal(goFetches, 1)
+  // The coalesced observation is not cached across a later pass, so a reset is re-read.
+  await adapter.readiness({ source: 'codex' })
+  assert.equal(codexFetches, 2)
+})
+
 test('a stalled collector is bounded and treated as unknown', async () => {
   let release
   const adapter = await createQuotaReadiness({

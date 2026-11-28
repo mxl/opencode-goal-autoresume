@@ -225,6 +225,181 @@ test('a newer pause survives an older slow accepted send', async () => {
   assert.equal(entry.pauseAt, 1_000_400)
 })
 
+test('a staged revert is a user hold: no resume, and the entry stays queued', async () => {
+  const e = env({ options: { readiness: async () => true } })
+  e.options.client = { ...e.options.client, session: async id => ({ id, location: { directory: '/p' }, time: {}, revert: { messageID: 'm1' } }) }
+  const r = new Recovery({ ...e.options, seed: [{ ...e.entry, seriesAt: e.now, nextAt: e.now }] })
+  await r.check()
+  assert.deepEqual(e.calls, [])
+  assert.equal(r.entries.size, 1)
+})
+
+test('an archive that lands during the intent write is caught by the post-intent guard', async () => {
+  const e = env({ options: { readiness: async () => true } })
+  let archived = false
+  e.options.client = {
+    ...e.options.client,
+    session: async id => ({ id, location: { directory: '/p' }, time: archived ? { archived: 1 } : {}, revert: undefined }),
+  }
+  let writes = 0
+  // The intent write itself is the race window: archive becomes visible right after it.
+  const write = async () => { writes++; archived = true }
+  const r = new Recovery({ ...e.options, write, seed: [{ ...e.entry, seriesAt: e.now, nextAt: e.now }] })
+  await r.check()
+  assert.ok(writes >= 1, 'the intent was persisted before the guard reran')
+  assert.deepEqual(e.calls, [], 'the native POST must not follow an archived read')
+  assert.equal(r.entries.size, 0)
+})
+
+test('a failed intent write never authorizes the command, and a later cycle retries after a fresh guard', async () => {
+  const e = env({ options: { readiness: async () => true } })
+  let fail = true
+  const r = new Recovery({ ...e.options, write: async () => { if (fail) throw new Error('disk full') }, seed: [{ ...e.entry, seriesAt: e.now, nextAt: e.now }] })
+  await r.check()
+  assert.deepEqual(e.calls, [], 'no durable intent means no dispatch')
+  fail = false
+  e.now += 30 * MIN
+  await r.check()
+  assert.deepEqual(e.calls.map(c => c.id), ['s'])
+})
+
+test('a durability failure after acceptance is not reported as an ambiguous send', async () => {
+  const e = env({ options: { readiness: async () => true } })
+  const logs = []
+  let writes = 0
+  const r = new Recovery({
+    ...e.options,
+    write: async () => { writes++; if (writes > 1) throw new Error('disk full') },
+    log: (level, event, fields) => logs.push({ level, event, ...fields }),
+    seed: [{ ...e.entry, seriesAt: e.now, nextAt: e.now }],
+  })
+  await r.check()
+  assert.deepEqual(e.calls.map(c => c.id), ['s'])
+  assert.ok(logs.some(line => line.event === 'recovery.resume-accepted'))
+  assert.ok(!logs.some(line => line.event === 'recovery.resume-ambiguous'))
+  assert.ok(logs.some(line => line.event === 'recovery.durability-failed'))
+})
+
+test('a timeout after the server accepted does not repeat the command', async () => {
+  const e = env({ options: { readiness: async () => true } })
+  let goal = { ...e.goal }
+  e.options.client = {
+    ...e.options.client,
+    goal: async () => goal,
+    resume: async () => { goal = { ...goal, status: 'active', updatedAt: goal.updatedAt + 1 }; throw new Error('timeout') },
+  }
+  const r = new Recovery({ ...e.options, seed: [{ ...e.entry, seriesAt: e.now, nextAt: e.now }] })
+  await r.check()
+  assert.deepEqual(e.calls, [])
+  e.now += 2 * H
+  await r.check()
+  assert.deepEqual(e.calls, [], 'the accepted command is observed as running, not sent again')
+  assert.equal(r.entries.get('s').state, 'sent')
+  // Once the goal finishes, observation removes the record without any further command.
+  goal = { ...goal, status: 'complete', updatedAt: goal.updatedAt + 1 }
+  await r.check()
+  assert.equal(r.entries.size, 0)
+  assert.deepEqual(e.calls, [])
+})
+
+test('an expired pause found later starts its series at the real pause time', async () => {
+  const e = env({ options: { classifier: async () => ({ notBefore: null }) } })
+  e.goal.updatedAt = e.now - 9 * D
+  const r = new Recovery({ ...e.options, seed: [], client: {
+    ...e.options.client,
+    sessions: async cursor => page(cursor ? [] : ['s'], null),
+    messages: async () => ({ data: [{ type: 'assistant', error: { message: 'limited' }, time: { completed: e.goal.updatedAt } }] }),
+  } })
+  await r.reconcile()
+  assert.equal(r.entries.get('s').seriesAt, e.goal.updatedAt)
+  await r.check()
+  assert.deepEqual(e.calls, [], 'a nine-day-old pause does not get a fresh seven-day window')
+  assert.equal(r.entries.get('s').state, 'expired')
+  // A restart re-reads the tombstone instead of re-aging the same pause.
+  const restored = new Recovery({ ...e.options, seed: [r.entries.get('s')] })
+  await restored.reconcile()
+  await restored.check()
+  assert.deepEqual(e.calls, [])
+})
+
+test('a stale cached failure does not suppress historical evidence', async () => {
+  const e = env({ options: { classifier: async () => ({ notBefore: null }) } })
+  // A different, unrelated failure is cached for this session first.
+  await new Recovery({ ...e.options }).event({ type: 'session.execution.failed', created: 5, data: { sessionID: 's', error: { message: 'unrelated' } } })
+  const r = new Recovery({ ...e.options, client: {
+    ...e.options.client,
+    sessions: async cursor => page(cursor ? [] : ['s'], null),
+    messages: async () => ({ data: [{ type: 'assistant', time: { completed: 999_000 }, error: { message: 'limited' } }] }),
+  } })
+  await r.event({ type: 'session.execution.failed', created: 5, data: { sessionID: 's', error: { message: 'unrelated' } } })
+  await r.reconcile()
+  assert.deepEqual([...r.entries.keys()], ['s'])
+})
+
+test('historical recovery pages past a long later conversation and isolates read failures', async () => {
+  const e = env({ options: { classifier: async () => ({ notBefore: null }) } })
+  const pages = {
+    first: { data: [{ type: 'assistant', time: { completed: 999_500 }, error: { message: 'a later manual chat' } }], cursor: { next: 'p2' } },
+    second: { data: [{ type: 'assistant', time: { completed: 999_000 }, error: { message: 'limited' } }], cursor: {} },
+  }
+  const seen = []
+  const r = new Recovery({ ...e.options, client: {
+    ...e.options.client,
+    sessions: async cursor => page(cursor ? [] : ['s', 'broken'], null),
+    goal: async id => id === 'broken' ? e.goal : e.goal,
+    messages: async (id, options = {}) => {
+      seen.push({ id, ...options })
+      if (id === 'broken') throw new Error('read failed')
+      return options.cursor ? pages.second : pages.first
+    },
+  } })
+  await r.reconcile()
+  assert.deepEqual([...r.entries.keys()], ['s'])
+  assert.deepEqual(seen.slice(0, 2).map(item => item.cursor ?? 'first'), ['first', 'p2'])
+  assert.ok(seen.every(item => item.type === 'assistant'), 'history reads only assistant messages')
+})
+
+test('a known reset resumes when the collector read is unknown, but a fresh block still wins', async () => {
+  const e = env()
+  let ready = null
+  const r = new Recovery({ ...e.options, quota: { supported: () => true, readiness: async () => ready }, seed: [{ ...e.entry, source: 'codex', notBefore: e.now + H, seriesAt: e.now, nextAt: e.now }] })
+  await r.check()
+  assert.deepEqual(e.calls, [])
+  e.now += H
+  await r.check()
+  assert.deepEqual(e.calls.map(c => c.id), ['s'], 'an unreadable source falls back to the known reset time')
+  // A fresh blocked observation overrides even a reset deadline in the past.
+  const blocked = env()
+  r.entries.clear()
+  Object.assign(r.entries, new Map([['s', { ...blocked.entry, source: 'codex', notBefore: blocked.now - 1, seriesAt: blocked.now, nextAt: 0 }]]))
+  ready = false
+  await r.check()
+  assert.deepEqual(blocked.calls, [])
+})
+
+test('archive, deletion and real progress cancel or reset the series', async () => {
+  const e = env({ options: { readiness: async () => true } })
+  const r = new Recovery({ ...e.options, seed: [{ ...e.entry, state: 'sent', seriesAt: e.now, nextAt: e.now }] })
+  await r.event({ type: 'session.archived', data: { sessionID: 's' } })
+  assert.equal(r.entries.size, 0)
+  const r2 = new Recovery({ ...e.options, seed: [{ ...e.entry, state: 'sent', seriesAt: e.now, nextAt: e.now }] })
+  await r2.event({ type: 'session.step.ended', data: { sessionID: 's' } })
+  assert.equal(r2.entries.size, 0, 'a step is real progress, so the old series ends')
+  const r3 = new Recovery({ ...e.options, seed: [{ ...e.entry, seriesAt: e.now, nextAt: e.now }] })
+  await r3.event({ type: 'session.deleted', data: { sessionID: 's' } })
+  assert.equal(r3.entries.size, 0)
+})
+
+test('the in-memory failure cache stays bounded in count and age', async () => {
+  const e = env({ options: { classifier: async () => null } })
+  const r = new Recovery(e.options)
+  for (let index = 0; index < 200; index++) await r.event({ type: 'session.execution.failed', created: index, data: { sessionID: `s${index}`, error: { message: 'limited' } } })
+  assert.ok(r.failures.size <= 64, `cache size ${r.failures.size}`)
+  e.now += 10 * MIN
+  await r.event({ type: 'session.execution.failed', created: 1, data: { sessionID: 'late', error: { message: 'limited' } } })
+  assert.ok(!r.failures.has('s0'), 'old entries are dropped')
+})
+
 test('historical pauses are reconciled page by page and need exact evidence', async () => {
   const e = env({ options: { classifier: async () => ({ notBefore: null }) } })
   const messages = {

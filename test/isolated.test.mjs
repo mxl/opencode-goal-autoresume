@@ -28,6 +28,18 @@ const BEHAVIORS = {
 const repo = fileURLToPath(new URL('..', import.meta.url))
 const workerPath = join(repo, 'src/worker.mjs')
 
+// The worker subprocess sees the same scrubbed environment as the isolated server.
+function workerEnv(app) {
+  return {
+    PATH: process.env.PATH ?? '/usr/bin:/bin:/usr/sbin:/sbin',
+    TMPDIR: process.env.TMPDIR ?? '/tmp',
+    LANG: process.env.LANG ?? 'en_US.UTF-8',
+    HOME: app.home,
+    XDG_STATE_HOME: app.state,
+    OPENCODE_USAGE_FIXTURE_URL: app.quotaURL,
+  }
+}
+
 function startWorker(app, logFile, workers) {
   const descriptor = openSync(logFile, 'a')
   const child = spawn(process.execPath, [
@@ -38,12 +50,7 @@ function startWorker(app, logFile, workers) {
     '--quota-timeout', '1000',
   ], {
     cwd: repo,
-    env: {
-      ...process.env,
-      HOME: app.home,
-      XDG_STATE_HOME: app.state,
-      OPENCODE_USAGE_FIXTURE_URL: app.quotaURL,
-    },
+    env: workerEnv(app),
     stdio: ['ignore', descriptor, descriptor],
   })
   closeSync(descriptor)
@@ -112,6 +119,16 @@ test('isolated OpenCode 2.4.2 resumes every ready native goal after the tested q
       const ids = new Set(entries.map(entry => entry.sessionID))
       return expectedQueued.every(id => ids.has(id))
     }, { label: 'durable queue receipt', timeout: 10_000 })
+
+    // One owner across processes: a second worker for the same service must be a clean no-op.
+    const duplicateLog = join(app.root, 'worker-duplicate.log')
+    const duplicate = startWorker(app, duplicateLog, workers)
+    const duplicateExit = await Promise.race([
+      once(duplicate, 'exit').then(([code]) => code),
+      delay(10_000).then(() => null),
+    ])
+    assert.equal(duplicateExit, 0, 'a duplicate worker exits cleanly instead of resuming in parallel')
+    assert.match(await readFile(duplicateLog, 'utf8'), /"event":"worker\.already-running"/)
 
     await app.api.archive(sessions.E2E_ARCHIVE)
     await app.api.command(sessions.E2E_CLEAR, 'goal', 'clear')

@@ -46,7 +46,8 @@ async function service({ error, retryAfterMs, pausedAt, goalID = 'g1' }) {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   const url = `http://127.0.0.1:${server.address().port}`
   const trigger = () => {
-    const message = error ?? '429 rate limit'
+    // A bare 429 or prose "rate limit" is not a quota; the default fixture uses real provider wording.
+    const message = error ?? 'usage_limit_reached'
     send({ type: 'session.execution.failed', created: pausedAt, data: { sessionID: 's1', error: { message, status: 429, retryAfterMs } } })
     state.goal = { ...state.goal, status: 'paused', reason: `The session failed: ${message}`, updatedAt: pausedAt }
     send({ type: 'rpc.opencode.goal.changed', data: { sessionID: 's1', goal: state.goal } })
@@ -123,17 +124,22 @@ test('a mixed LiteLLM failure waits for fresh Codex quota even after its reset t
   await recovery.event((await stream.next()).value)
   const live = { disabled: false, blocked: false, cooldowns: 0, source: 'live', usageLimited: false, windows: [{ left: 20 }] }
 
+  // A fresh positive status is not enough before the reported reset time.
   quotaRead = { ok: true, accounts: [{ ...live, observedAt: new Date(now).toISOString() }] }
   await recovery.check()
   assert.deepEqual(app.state.commands, [])
+  // After the reset, a stale/unknown collector read still honours the confirmed reset time.
   now = pausedAt + 180_000
-  await recovery.check()
-  assert.deepEqual(app.state.commands, [])
-  quotaRead = { ok: false }
-  await recovery.check()
-  assert.deepEqual(app.state.commands, [])
-  quotaRead = { ok: true, accounts: [{ ...live, observedAt: new Date(now).toISOString() }] }
   await recovery.check()
   assert.deepEqual(app.state.commands, [{ name: 'goal', text: 'resume' }])
   assert.equal(app.state.goal.id, 'g1')
+  // A fresh blocked observation always wins over a reset time in the past.
+  const blocked = new Recovery({ client: await OpenCode.discover({ file: app.file }), quota: await createQuotaReadiness({
+    config: { cliproxyapi: { enabled: true } }, clock: () => now,
+    collectors: { fetchClipProxy: async () => ({ ok: true, accounts: [{ ...live, usageLimited: true, observedAt: new Date(now).toISOString() }] }) },
+  }), clock: () => now })
+  blocked.entries.set('s1', { sessionID: 's1', goalID: 'g1', pauseAt: pausedAt, directory: '/work', notBefore: pausedAt + 1000, source: 'codex', seriesAt: now, nextAt: now, state: 'waiting' })
+  const before = app.state.commands.length
+  await blocked.check()
+  assert.equal(app.state.commands.length, before)
 })

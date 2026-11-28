@@ -24,6 +24,30 @@ test('the generated LaunchAgent has explicit paths and passes plutil -lint', asy
   }
 })
 
+test('custom XDG roots are explicit in the plist, since launchd does not inherit a shell', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'goal-launchagent-xdg-'))
+  try {
+    const plist = createLaunchAgent({
+      repo: dir, node: process.execPath, stateDirectory: join(dir, 'state'), logDirectory: join(dir, 'logs'),
+      stateHome: join(dir, 'xdg-state'), configHome: join(dir, 'xdg-config'), catchUpInterval: 900_000,
+    })
+    assert.match(plist, /<key>XDG_STATE_HOME<\/key>\s*<string>[^<]*xdg-state<\/string>/)
+    assert.match(plist, /<key>XDG_CONFIG_HOME<\/key>\s*<string>[^<]*xdg-config<\/string>/)
+    assert.match(plist, /--catch-up-interval<\/string>\s*<string>900000<\/string>/)
+    assert.doesNotMatch(plist, /OPENCODE_PASSWORD|apiKey|token|Bearer/i)
+    const file = join(dir, 'agent.plist')
+    await writeFile(file, plist)
+    assert.equal(execFileSync('plutil', ['-lint', file], { encoding: 'utf8' }).trim(), `${file}: OK`)
+    // A relative root is rejected rather than silently inherited from the wrong place.
+    assert.throws(() => createLaunchAgent({ repo: dir, stateHome: 'relative/state' }), /stateHome must be an absolute path/)
+    // No XDG overrides means defaults, and no empty environment block.
+    const plain = createLaunchAgent({ repo: dir, node: process.execPath, stateDirectory: join(dir, 's2'), logDirectory: join(dir, 'l2') })
+    assert.doesNotMatch(plain, /EnvironmentVariables/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 test('the generator CLI writes a plist usable by plutil -lint', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'goal-launchagent-cli-'))
   try {

@@ -12,7 +12,10 @@ Options:
   --state <path>         Absolute state directory
   --logs <path>          Absolute log directory
   --interval <ms>        Recovery check interval (default: 30000)
+  --catch-up-interval <ms>  Historical catch-up interval (default: 300000)
   --quota-timeout <ms>   Collector timeout (default: 2000)
+  --state-home <path>    XDG_STATE_HOME for the OpenCode service registration and lease
+  --config-home <path>   XDG_CONFIG_HOME (set when it differs from the launchd default)
   --label <name>         LaunchAgent label (default: ${LABEL})
   --out <file>           Write the plist to a file instead of stdout
 `
@@ -29,6 +32,9 @@ for (let index = 0; index < argv.length; index++) {
   else if (flag === '--logs') options.logDirectory = value
   else if (flag === '--interval') options.interval = Number(value)
   else if (flag === '--quota-timeout') options.quotaTimeoutMs = Number(value)
+  else if (flag === '--catch-up-interval') options.catchUpInterval = Number(value)
+  else if (flag === '--state-home') options.stateHome = value
+  else if (flag === '--config-home') options.configHome = value
   else if (flag === '--label') options.label = value
   else if (flag === '--out') options.out = value
   else { console.error(`Unknown option: ${flag}`); process.exit(2) }
@@ -46,6 +52,10 @@ if (options.interval !== undefined && !(Number.isFinite(options.interval) && opt
 }
 if (options.quotaTimeoutMs !== undefined && !(Number.isFinite(options.quotaTimeoutMs) && options.quotaTimeoutMs > 0)) {
   console.error('Invalid --quota-timeout')
+  process.exit(2)
+}
+if (options.catchUpInterval !== undefined && !(Number.isFinite(options.catchUpInterval) && options.catchUpInterval > 0)) {
+  console.error('Invalid --catch-up-interval')
   process.exit(2)
 }
 

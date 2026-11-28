@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { classify, classifyError } from '../src/quota.mjs'
 
 test('classifies a structured temporary limit without leaking its message', async () => {
-  assert.deepEqual(await classify({ created: 1000, data: { error: { type: 'provider.rate-limit', message: 'secret', retryAfterMs: 500 } } }), { notBefore: 1500 })
+  assert.deepEqual(await classify({ created: 1000, data: { error: { type: 'provider.rate-limit', message: 'Usage limit reached: secret', retryAfterMs: 500 } } }), { notBefore: 1500 })
   assert.deepEqual(classifyError({ type: 'provider.go-limit', message: 'secret' }, {}, 1000), { notBefore: null, source: 'go' })
   for (const error of [{ status: 429, message: '429' }, { type: 'provider.quota', message: 'insufficient_quota' }, { type: 'provider.auth', message: 'rate limit' }]) assert.equal(classifyError(error, {}, 1000), null)
 })
@@ -38,16 +38,59 @@ test('hard auth, balance and context failures are never planned', () => {
     { type: 'provider.rate-limit', message: 'invalid api key' },
     { status: 429, message: '429 Too Many Requests' },
     { type: 'provider.rate-limit', message: 'rate limit' , retryAfterMs: null },
-  ].slice(0, 6)) assert.equal(classifyError(error, {}, 1000), null, error.message)
+    { type: 'provider.content-filter', message: 'usage_limit_reached was mentioned in a policy block' },
+  ]) assert.equal(classifyError(error, {}, 1000), null, error.message)
   // A proven temporary limit without a trustworthy clock still waits on the rare schedule.
   assert.deepEqual(classifyError({ type: 'provider.rate-limit', message: 'Rate limit reached' }, {}, 1000), { notBefore: null })
-  assert.equal(classifyError({ type: 'provider.rate-limit', message: 'rate limit', retryAfterMs: -1 }, {}, 1000).notBefore, null)
+  assert.equal(classifyError({ type: 'provider.rate-limit', message: 'rate limit', retryAfterMs: 0 }, {}, 1000), null)
 })
 
 test('structurally temporary errors work even when the message is opaque', () => {
-  for (const type of ['provider.rate-limit', 'provider.free-limit', 'provider.chatgpt-limit', 'provider.budget-limit']) assert.deepEqual(classifyError({ type, message: '' }, {}, 1), { notBefore: null })
+  for (const type of ['provider.free-limit', 'provider.chatgpt-limit', 'provider.budget-limit']) assert.deepEqual(classifyError({ type, message: '' }, {}, 1), { notBefore: null })
   assert.deepEqual(classifyError({ type: 'provider.go-limit', message: '' }, {}, 1), { notBefore: null, source: 'go' })
   assert.deepEqual(classifyError({ type: 'provider.go-limit', message: 'Go weekly usage limit reached', status: 429 }, {}, 1), { notBefore: null, source: 'go' })
+})
+
+test('a bare typed 429 is not a quota unless a provider limit or a real retry hint says so', () => {
+  // The native classifier types any otherwise-unmatched 429 as provider.rate-limit; that alone is not proof.
+  assert.equal(classifyError({ type: 'provider.rate-limit', status: 429, message: 'Request failed' }, {}, 1000), null)
+  assert.equal(classifyError({ type: 'provider.rate-limit', status: 429, message: '' }, {}, 1000), null)
+  // A retry hint alone is ordinary throttling OpenCode already manages, not a stopped quota window.
+  assert.equal(classifyError({ type: 'provider.rate-limit', status: 429, message: '', retryAfterMs: 60_000 }, {}, 1000), null)
+  assert.equal(classifyError({ status: 429, message: '429', retryAfterMs: 60_000 }, {}, 1000), null)
+  // Real provider wording does identify a temporary limit, and its hint is then honoured.
+  assert.deepEqual(classifyError({ type: 'provider.rate-limit', status: 429, message: 'Usage limit reached' }, {}, 1000), { notBefore: null })
+  assert.deepEqual(classifyError({ type: 'provider.rate-limit', status: 429, message: 'Usage limit reached', retryAfterMs: 60_000 }, {}, 1000), { notBefore: 61_000 })
+})
+
+test('authentication, payment and policy statuses are denied even when their prose echoes a limit code', () => {
+  for (const status of [401, 403, 407, 413, 422]) {
+    assert.equal(classifyError({ type: 'provider.http', status, message: 'usage_limit_reached' }, {}, 1000), null, `HTTP ${status}`)
+    assert.equal(classifyError({ type: 'provider.rate-limit', status, message: 'rate limit reached', retryAfterMs: 60_000 }, {}, 1000), null, `HTTP ${status} with a hint`)
+  }
+  assert.equal(classifyError({ type: 'provider.http', status: 402, message: 'insufficient_quota usage_limit_reached' }, {}, 1000), null)
+  assert.equal(classifyError({ type: 'provider.quota', status: 402, message: 'usage_limit_reached', retryAfterMs: 60_000 }, {}, 1000), null)
+  // A recognized resettable budget really is resettable, even on the payment status.
+  assert.deepEqual(classifyError({ type: 'provider.budget-limit', status: 402, message: '' }, {}, 1000), { notBefore: null })
+  // A confirmed fallback window still rescues a primary payment failure.
+  assert.deepEqual(
+    classifyError({ type: 'provider.quota', status: 402, message: 'insufficient_quota. Fallback to cliproxy/gpt-x: {"type":"usage_limit_reached","resets_in_seconds":30}' }, {}, 1000),
+    { notBefore: 31_000, source: 'codex' },
+  )
+})
+
+test('a realistic LiteLLM mixed body keeps the confirmed fallback window', () => {
+  const message = 'litellm.RateLimitError: OpenAIException - You exceeded your current quota. Fallback to cliproxy/gpt-6.2-astra failed: {\"error\":{\"type\":\"usage_limit_reached\",\"resets_at\":1800000000}}'
+  const body = JSON.stringify({ error: { message, type: 'insufficient_quota', code: 'insufficient_quota' } })
+  assert.deepEqual(classifyError({ type: 'provider.rate-limit', status: 429, message, response: { body } }, { providerID: 'litellm' }, 1700000000000), { notBefore: 1800000000000, source: 'codex' })
+})
+
+test('the pinned Claude Agent reset prose is honoured, and a bare wall-clock time is not guessed', () => {
+  const pinned = 'Claude Code subscription limit reached (extra usage). Resets at 2026-01-01T00:00:00.000Z.'
+  assert.deepEqual(classifyError({ type: 'provider.rate-limit', status: 429, message: pinned }, {}, Date.parse('2025-12-31T00:00:00Z')), { notBefore: Date.parse('2026-01-01T00:00:00Z') })
+  // The live form names a local time without a usable offset; it waits on the unknown-reset ladder instead.
+  const live = "You've hit your session limit · resets 4:20pm (America/New_York)"
+  assert.deepEqual(classifyError({ type: 'provider.rate-limit', status: 429, message: live }, {}, 1000), { notBefore: null })
 })
 
 test('random or hostile payloads stay bounded and produce only classification', () => {
@@ -60,8 +103,22 @@ test('random or hostile payloads stay bounded and produce only classification', 
 
 test('direct Codex model and Go errors retain their source', async () => {
   const model = { providerID: 'litellm', modelID: 'cliproxy/gpt-x' }
-  assert.deepEqual(await classify({ created: 1000, data: { error: { type: 'provider.rate-limit', message: 'rate limited' } } }, { messages: { data: [{ type: 'idle' }, { type: 'assistant', model }] } }), { notBefore: null, source: 'codex' })
-  assert.deepEqual(classifyError({ type: 'provider.rate-limit', message: 'limit' }, { providerID: 'opencode-go', modelID: 'x' }, 1000), { notBefore: null, source: 'go' })
+  const messages = { data: [{ type: 'idle' }, { type: 'assistant', model, error: { type: 'provider.rate-limit', message: 'usage limit reached' }, time: { completed: 1000 } }] }
+  assert.deepEqual(await classify({ created: 1000, data: { error: { type: 'provider.rate-limit', message: 'usage limit reached' } } }, { messages }), { notBefore: null, source: 'codex' })
+  assert.deepEqual(classifyError({ type: 'provider.rate-limit', message: 'usage limit reached' }, { providerID: 'opencode-go', modelID: 'x' }, 1000), { notBefore: null, source: 'go' })
+})
+
+test('the model comes from the assistant that actually failed, not the newest unrelated message', async () => {
+  const event = { created: 1000, data: { error: { type: 'provider.rate-limit', message: 'usage limit reached' } } }
+  const messages = { data: [
+    { type: 'idle', outcome: 'failed', error: event.data.error },
+    { type: 'assistant', model: { providerID: 'litellm', id: 'cliproxy/gpt-x' }, error: event.data.error, time: { completed: 1000 } },
+    { type: 'assistant', model: { providerID: 'litellm', id: 'primary-model' }, time: { completed: 500 } },
+  ] }
+  assert.deepEqual(await classify(event, { messages }), { notBefore: null, source: 'codex' })
+  // An unmatched assistant alone cannot lend its route to a newer failure.
+  const mismatched = { data: [{ type: 'assistant', model: { providerID: 'litellm', id: 'cliproxy/gpt-x' }, error: { message: 'a different failure' }, time: { completed: 1000 } }] }
+  assert.deepEqual(await classify(event, { messages: mismatched }), { notBefore: null })
 })
 
 test('untrustworthy reset values do not become an immediate resume', () => {
@@ -78,4 +135,22 @@ test('untrustworthy reset values do not become an immediate resume', () => {
 test('a JSON reset survives only as an escaped string body, as real LiteLLM responses carry it', () => {
   const body = JSON.stringify({ type: 'usage_limit_reached', resets_at: 1800000000 })
   assert.deepEqual(classifyError({ type: 'provider.quota', message: 'usage_limit_reached', response: { body } }, {}, 1000), { notBefore: 1800000000000 })
+})
+
+test('a structural hard error is rejected before any fallback prose is scanned', () => {
+  const message = 'Unauthorized. Fallback to cliproxy/gpt-x: {"type":"usage_limit_reached","resets_in_seconds":30}'
+  // The envelope type already says authentication: the quoted fallback cannot rescue it.
+  assert.equal(classifyError({ type: 'provider.auth', status: 401, message }, {}, 1000), null)
+  // A hard payment status is equally settled by structure.
+  assert.equal(classifyError({ type: 'provider.http', status: 402, message }, {}, 1000), null)
+  // The same prose on a genuinely resettable provider type keeps the confirmed fallback window.
+  assert.deepEqual(classifyError({ type: 'provider.rate-limit', status: 429, message }, {}, 1000), { notBefore: 31_000, source: 'codex' })
+})
+
+test('an untyped reviewer frame with a named limit code still schedules, but a hard type never does', () => {
+  // The plugin maps a frame without a `type` to provider.unknown; the nested limit code remains the signal.
+  assert.deepEqual(classifyError({ type: 'provider.unknown', status: 429, message: 'usage_limit_reached' }, {}, 1000), { notBefore: null })
+  assert.equal(classifyError({ type: 'provider.unknown', status: 429, message: 'Request failed' }, {}, 1000), null)
+  assert.equal(classifyError({ type: 'provider.transport', message: 'usage_limit_reached', retryAfterMs: 60_000 }, {}, 1000), null)
+  assert.equal(classifyError({ type: 'provider.invalid-request', message: 'usage_limit_reached' }, {}, 1000), null)
 })

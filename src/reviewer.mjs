@@ -52,6 +52,9 @@ const STORAGE_PREFIX = `${RPC_ID}:signal:`
 const CORRELATION_WINDOW_MS = 30_000
 const CLOCK_SKEW_MS = 1_000
 const SOURCES = new Set(['codex', 'go'])
+// Attempt bookkeeping is in memory only; cap it so a busy server cannot grow it without bound.
+const MAX_TRACKED_SESSIONS = 512
+const MAX_RETRY_AFTER_MS = 366 * 86400_000
 
 // Ticket 02 supplies the shared classifier. Until that lands the default plugin records nothing,
 // so the plugin can be merged and tested independently.
@@ -84,39 +87,65 @@ export function createReviewerPlugin({ classify = sharedClassifier, clock = Date
     async setup(ctx) {
       const pending = new Map()
       const epochs = new Map()
+      // All storage mutations for a session run one at a time and re-check the latest attempt/observation,
+      // so an older detached inspection can never overwrite or resurrect newer evidence.
+      const queues = new Map()
+      const serial = (sessionID, run) => {
+        const previous = queues.get(sessionID) ?? Promise.resolve()
+        const next = previous.then(run, run)
+        queues.set(sessionID, next.catch(() => {}))
+        return next.finally(() => { if (queues.get(sessionID) === next) queues.delete(sessionID) })
+      }
+      // Refresh a session's position and evict the oldest bookkeeping once the cap is exceeded.
+      const touch = sessionID => {
+        const epoch = epochs.get(sessionID)
+        if (epoch === undefined) return
+        epochs.delete(sessionID)
+        epochs.set(sessionID, epoch)
+        while (epochs.size > MAX_TRACKED_SESSIONS) {
+          const oldest = epochs.keys().next().value
+          pending.delete(oldest)
+          queues.delete(oldest)
+          epochs.delete(oldest)
+        }
+      }
 
-      const clear = async (sessionID, epoch) => {
+      // `pending` belongs to the generate hook and is never touched here: a clear from a newer attempt must
+      // not erase the attempt record the next response needs.
+      const clear = (sessionID, epoch) => serial(sessionID, async () => {
         if (epoch !== undefined && epochs.get(sessionID) !== epoch) return false
-        pending.delete(sessionID)
         await safe(() => ctx.storage.remove(STORAGE_PREFIX + sessionID))
         return true
-      }
+      })
 
       await ctx.session.hook('generate', event => {
         const epoch = (epochs.get(event.sessionID) ?? 0) + 1
         epochs.set(event.sessionID, epoch)
         pending.delete(event.sessionID)
+        touch(event.sessionID)
         if (!isReviewer(event)) return
         // A new reviewer attempt supersedes an earlier reviewer failure in this session, so an old
         // failure can never be attributed to a later unrelated pause.
         void track(() => clear(event.sessionID, epoch))
         // Read the active revision in the background: it must not delay the reviewer request itself.
         const goal = safe(() => withTimeout(ctx.rpc(GoalDefinition).get({ sessionID: event.sessionID }), timeoutMs))
-        pending.set(event.sessionID, { model: event.model, goal, epoch })
+        pending.set(event.sessionID, { model: event.model, goal, epoch, sequence: 0 })
       })
 
       await ctx.session.hook('http.response', event => {
         const attempt = pending.get(event.sessionID)
         if (!attempt || event.kind !== 'generate') return
+        // A retry of the same request produces several responses; only the latest observation counts.
+        const sequence = ++attempt.sequence
         // Detached so collection can never delay or break the real model stream. The attempt stays
         // pending so a retry of the same reviewer request can still clear an earlier failure.
-        void track(() => inspect(event, attempt))
+        void track(() => inspect(event, attempt, sequence))
       })
 
-      async function inspect(event, attempt) {
+      async function inspect(event, attempt, sequence) {
         const occurredAt = clock()
-        const bounded = await boundedBody(event.response, { maxBodyBytes, timeoutMs })
-        if (epochs.get(event.sessionID) !== attempt.epoch) return
+        const bounded = await boundedBody(event.response, { maxBodyBytes, timeoutMs, now: occurredAt })
+        if (epochs.get(event.sessionID) !== attempt.epoch || attempt.sequence !== sequence) return
         // Unknown (uncloneable, oversized or stalled body) leaves any earlier record as it was.
         if (bounded === null) return
         // A successful reviewer answer makes any earlier failed attempt obsolete.
@@ -124,23 +153,23 @@ export function createReviewerPlugin({ classify = sharedClassifier, clock = Date
         const error = structuralError(bounded, occurredAt)
         if (!error) return void (await clear(event.sessionID, attempt.epoch))
         const signal = normalizeSignal(await Promise.resolve(classify(error, attempt.model, occurredAt)).catch(() => null))
-        if (epochs.get(event.sessionID) !== attempt.epoch) return
+        if (epochs.get(event.sessionID) !== attempt.epoch || attempt.sequence !== sequence) return
         if (!signal) return void (await clear(event.sessionID, attempt.epoch))
         const goal = await safe(() => Promise.resolve(attempt.goal))
         // Without the exact active revision observed at failure time, nothing can be bound later.
         if (!goal || typeof goal.id !== 'string' || !Number.isFinite(goal.updatedAt)) return
-        if (epochs.get(event.sessionID) !== attempt.epoch) return
-        await safe(() => ctx.storage.set(STORAGE_PREFIX + event.sessionID, {
-          goalID: goal.id,
-          revision: goal.updatedAt,
-          notBefore: signal.notBefore,
-          ...(signal.source ? { source: signal.source } : {}),
-          observedAt: occurredAt,
-          epoch: attempt.epoch,
-        }))
-        // A newer attempt started while the write was in flight: never keep the older signal.
-        if (epochs.get(event.sessionID) !== attempt.epoch)
-          await safe(() => ctx.storage.remove(STORAGE_PREFIX + event.sessionID))
+        // Serialized with any newer clear/write; the latest-observation check runs inside the queue.
+        await serial(event.sessionID, async () => {
+          if (epochs.get(event.sessionID) !== attempt.epoch || attempt.sequence !== sequence) return
+          await safe(() => ctx.storage.set(STORAGE_PREFIX + event.sessionID, {
+            goalID: goal.id,
+            revision: goal.updatedAt,
+            notBefore: signal.notBefore,
+            ...(signal.source ? { source: signal.source } : {}),
+            observedAt: occurredAt,
+            epoch: attempt.epoch,
+          }))
+        })
       }
 
       await ctx.rpc.register(Definition, {
@@ -152,7 +181,7 @@ export function createReviewerPlugin({ classify = sharedClassifier, clock = Date
           // A worker read that raced a newer reviewer attempt must not resurrect the older signal. After a
           // plugin restart the epoch map is empty, so the record is kept and the pause correlation decides.
           if (epochs.has(sessionID) && epochs.get(sessionID) !== record.epoch) {
-            await safe(() => ctx.storage.remove(key))
+            await clear(sessionID, epochs.get(sessionID))
             return null
           }
           let goal
@@ -214,7 +243,7 @@ function isReviewer(event) {
  * never fail normal work. Returns null when there is nothing to inspect: a buffered 2xx answer, an
  * oversized body, a missing body or a read that does not finish in time.
  */
-async function boundedBody(response, { maxBodyBytes, timeoutMs }) {
+async function boundedBody(response, { maxBodyBytes, timeoutMs, now }) {
   if (!response || typeof response.clone !== 'function') return null
   const contentType = response.headers?.get?.('content-type') ?? ''
   const streaming = contentType.includes('text/event-stream')
@@ -227,7 +256,29 @@ async function boundedBody(response, { maxBodyBytes, timeoutMs }) {
     return null
   }
   const body = await readAtMost(clone, maxBodyBytes, timeoutMs)
-  return body === null ? null : { status: response.status, body, streaming }
+  if (body === null) return null
+  return { status: response.status, body, streaming, retryAfterMs: retryAfterHeader(response.headers, now) }
+}
+
+// A Retry-After header is either delay-seconds or an HTTP-date. Anything else (negative, zero, non-numeric,
+// a date in the past, an absurd far future) is discarded rather than guessed at.
+function retryAfterHeader(headers, occurredAt) {
+  const value = headers?.get?.('retry-after')
+  if (typeof value !== 'string' || value.trim() === '') return undefined
+  const text = value.trim()
+  if (/^\d+$/.test(text)) {
+    const seconds = Number(text)
+    const ms = seconds * 1000
+    if (!Number.isFinite(ms) || ms <= 0 || ms > MAX_RETRY_AFTER_MS) return undefined
+    return ms
+  }
+  // HTTP-date (RFC 7231). Reject impossible dates: Date.parse rolls some of them over silently.
+  if (!/^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(text)) return undefined
+  const at = Date.parse(text)
+  if (!Number.isFinite(at) || !Number.isFinite(occurredAt)) return undefined
+  const ms = at - occurredAt
+  if (ms <= 0 || ms > MAX_RETRY_AFTER_MS) return undefined
+  return ms
 }
 
 async function readAtMost(response, maxBodyBytes, timeoutMs) {
@@ -298,13 +349,14 @@ function withTimeout(promise, timeoutMs) {
  * plain body and as a terminal SSE `data:` frame. A numeric `code` is the HTTP status; a string
  * code stays available only through the raw JSON body the classifier reads.
  */
-function structuralError({ status, body, streaming }, occurredAt) {
+function structuralError({ status, body, streaming, retryAfterMs: headerHint }, occurredAt) {
   const value = streaming ? terminalFrame(body) : parseJson(body)
   const raw = value?.error ?? value?.response?.error
   if (!raw || typeof raw !== 'object') {
     return status >= 400 ? { type: 'provider.http', message: '', status, response: { body } } : null
   }
-  const retryAfterMs = resetHint({ ...raw, ...(value?.response ?? {}) }, occurredAt)
+  // The response header is authoritative over a body hint when it carries a valid value.
+  const retryAfterMs = headerHint ?? resetHint({ ...raw, ...(value?.response ?? {}) }, occurredAt)
   const code = httpStatus(raw.code, raw.status, value?.status, status >= 400 ? status : undefined)
   return {
     type: typeof raw.type === 'string' ? raw.type : 'provider.unknown',

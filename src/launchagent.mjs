@@ -30,6 +30,11 @@ export function createLaunchAgent({
   logDirectory = join(homedir(), 'Library', 'Logs', 'opencode-goal-autoresume'),
   interval = 30_000,
   quotaTimeoutMs = 2_000,
+  catchUpInterval,
+  // launchd does not inherit a shell's XDG roots. When the OpenCode service or the usage checkout lives
+  // outside the defaults, pass the roots explicitly so discovery and the single-owner lease agree.
+  stateHome,
+  configHome,
 } = {}) {
   if (typeof label !== 'string' || !label) throw new Error('label is required')
   const args = [
@@ -40,6 +45,11 @@ export function createLaunchAgent({
     '--quota-timeout', String(quotaTimeoutMs),
   ]
   if (usagePath !== undefined) args.push('--usage', absolute('usagePath', usagePath))
+  if (catchUpInterval !== undefined) args.push('--catch-up-interval', String(catchUpInterval))
+  const environment = [
+    ...(stateHome === undefined ? [] : [['XDG_STATE_HOME', absolute('stateHome', stateHome)]]),
+    ...(configHome === undefined ? [] : [['XDG_CONFIG_HOME', absolute('configHome', configHome)]]),
+  ]
   const log = absolute('logDirectory', logDirectory)
   const program = args.map(value => `    <string>${escape(value)}</string>`).join('\n')
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -53,7 +63,11 @@ export function createLaunchAgent({
 ${program}
   </array>
   <key>WorkingDirectory</key>
-  <string>${escape(absolute('repo', repo))}</string>
+  <string>${escape(absolute('repo', repo))}</string>${environment.length ? `
+  <key>EnvironmentVariables</key>
+  <dict>
+${environment.map(([key, value]) => `    <key>${key}</key>\n    <string>${escape(value)}</string>`).join('\n')}
+  </dict>` : ''}
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>

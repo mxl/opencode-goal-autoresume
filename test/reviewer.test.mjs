@@ -64,13 +64,16 @@ function harness({ classify, ...options } = {}) {
   })
   f.generate = (text = REVIEWER_PREFIX, id = sessionID, seenModel = model) =>
     hooks.generate({ sessionID: id, model: seenModel, messages: [{ role: 'user', content: [{ type: 'text', text }] }] })
-  f.response = async (body, { status = 429, kind = 'generate', id = sessionID, response } = {}) => {
-    await hooks['http.response']({
+  // Raw hook dispatch without waiting for detached inspections, for tests that interleave two responses.
+  f.respond = (body, { status = 429, kind = 'generate', id = sessionID, response, headers } = {}) =>
+    hooks['http.response']({
       sessionID: id,
       model,
       kind,
-      response: response ?? new Response(body, { status, headers: { 'content-type': 'application/json' } }),
+      response: response ?? new Response(body, { status, headers: { 'content-type': 'application/json', ...headers } }),
     })
+  f.response = async (body, options = {}) => {
+    await f.respond(body, options)
     await f.plugin.whenIdle()
   }
   f.read = () => f.handlers.get({ sessionID })
@@ -319,6 +322,77 @@ test('a stalled response body is abandoned within the bound and the real stream 
   await f.response(undefined, { response })
   assert.ok(Date.now() - startedAt < 1_000)
   assert.equal(await response.text(), body)
+})
+
+test('a slow old failure body that completes after a newer success never becomes evidence', async () => {
+  const f = await started()
+  await f.generate()
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const slow = new Response(new ReadableStream({
+    async start(controller) {
+      controller.enqueue(new TextEncoder().encode('{"error":{"type":"provider.quota"}}'))
+      await gate
+      controller.close()
+    },
+  }), { status: 429, headers: { 'content-type': 'application/json' } })
+  const first = f.respond(undefined, { response: slow })
+  await new Promise(resolve => setImmediate(resolve))
+  // The newer reviewer attempt succeeds and clears the key while the old body is still unread.
+  await f.generate()
+  await f.response('{"verdict":"done"}', { status: 200 })
+  assert.equal(f.store.size, 0)
+  release()
+  await first
+  await f.plugin.whenIdle()
+  assert.equal(f.store.size, 0, 'the older failure must not overwrite the newer success')
+  f.setGoal(paused)
+  assert.equal(await f.read(), null)
+})
+
+test('two overlapping failures keep only the latest observation for the same attempt', async () => {
+  // The newer retry is a hard auth failure, so it clears; the stale quota body must not resurrect evidence.
+  const f = await started({ classify: error => error.type === 'provider.quota' ? { notBefore: 5000 } : null })
+  await f.generate()
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const old = new Response(new ReadableStream({
+    async start(controller) {
+      controller.enqueue(new TextEncoder().encode('{"error":{"type":"provider.quota"}}'))
+      await gate
+      controller.close()
+    },
+  }), { status: 429, headers: { 'content-type': 'application/json' } })
+  const pendingOld = f.respond(undefined, { response: old })
+  await new Promise(resolve => setImmediate(resolve))
+  // A retry of the same request produces a newer response; the stale body must not win afterwards.
+  await f.response(undefined, { response: new Response('{"error":{"type":"provider.auth"}}', { status: 401, headers: { 'content-type': 'application/json' } }) })
+  release()
+  await pendingOld
+  await f.plugin.whenIdle()
+  assert.equal(f.store.size, 0)
+})
+
+test('a Retry-After header is captured as validated seconds or an HTTP-date', async () => {
+  const seconds = await started()
+  await seconds.generate()
+  await seconds.response(undefined, { response: new Response('{"error":{"message":"slow down"}}', { status: 429, headers: { 'content-type': 'application/json', 'retry-after': '120' } }) })
+  assert.equal(seconds.calls.at(-1).error.retryAfterMs, 120_000)
+
+  const date = await started()
+  // A real clock: the sanity bound rejects a date more than a year from the observation.
+  date.now = Date.parse('2026-01-01T00:00:00Z')
+  await date.generate()
+  const at = new Date(date.now + 60_000).toUTCString()
+  await date.response(undefined, { response: new Response('{"error":{"message":"slow down"}}', { status: 429, headers: { 'content-type': 'application/json', 'retry-after': at } }) })
+  assert.equal(date.calls.at(-1).error.retryAfterMs, Date.parse(at) - date.calls.at(-1).occurredAt)
+
+  for (const header of ['soon', '-5', '0', '1e9', 'Wed, 32 Jan 2026 00:00:00 GMT']) {
+    const invalid = await started()
+    await invalid.generate()
+    await invalid.response(undefined, { response: new Response('{"error":{"message":"slow down"}}', { status: 429, headers: { 'content-type': 'application/json', 'retry-after': header } }) })
+    assert.equal(invalid.calls.at(-1).error.retryAfterMs, undefined, header)
+  }
 })
 
 test('reader helper returns only the normalized signal bound to the exact current pause', async () => {

@@ -26,8 +26,9 @@ The worker never starts, stops, reconfigures or upgrades OpenCode. It reads the 
 
 ## 1. Check out and test
 
+Work in your existing checkout (this repository has no configured remote):
+
 ```sh
-git clone <this-repository> ~/projects/opencode-goal-autoresume
 cd ~/projects/opencode-goal-autoresume
 node --test
 ```
@@ -46,21 +47,23 @@ The plugin records only a normalized quota signal for the native reviewer reques
 
 ```sh
 mkdir -p ~/.config/opencode/plugins
-ln -sfn "$PWD/src/reviewer.mjs" ~/.config/opencode/plugins/opencode-goal-autoresume.js
+ln -s "$PWD/src/reviewer.mjs" ~/.config/opencode/plugins/opencode-goal-autoresume.js
 opencode reload
 ```
 
-The `.js` symlink is deliberate: OpenCode 2.4.2 auto-discovers plugin files in `~/.config/opencode/plugins`, while the implementation remains an ESM `.mjs` module. Confirm the plugin RPC is registered before relying on reviewer-quota recovery:
+The `.js` symlink is deliberate: OpenCode 2.4.2 auto-discovers plugin files in `~/.config/opencode/plugins`, while the implementation remains an ESM `.mjs` module. `ln -s` without `-f` will not clobber an existing unrelated file at that path; remove a stale symlink yourself first. Confirm the plugin RPC is registered before relying on reviewer-quota recovery:
 
 ```sh
-opencode api POST /api/rpc/opencode-goal-autoresume/get \
+opencode api rpc.call \
+  --param rpcID=opencode.goal-autoresume \
+  --param method=get \
   --param "location[directory]=$PWD" \
   -d '{"input":{"sessionID":"ses_probe"}}'
 ```
 
-An output of `null` is the expected response when no reviewer failure is stored. A 404 means the plugin is not loaded.
+Use the registered operation `rpc.call` (POST `/api/rpc/:rpcID/:method`). A raw `POST /api/rpc/...` with `--param` is *not* interpolated: the pinned CLI ignores `--param` for raw method/path requests. An output of `null` is the expected response when no reviewer failure is stored. An absent plugin is reported as an `rpc.unavailable` protocol error, which the pinned server maps to **HTTP 400**, not 404.
 
-If the plugin is absent, the worker still handles quota failures from the main session; it cannot see a quota failure that happened only in the reviewer request.
+If the plugin is absent, the worker still handles quota failures from the main session; it cannot see a quota failure that happened only in the reviewer request. Reviewer evidence is collected only from OpenCode's buffered HTTP/SSE provider responses: native HTTP providers and `openai-compatible` routes. The built-in Claude Agent provider streams through the Claude SDK and does not pass through that HTTP hook, so a reviewer-only limit there may surface as the generic goal pause without proof; the goal then stays paused until it is resumed manually.
 
 ## 3. Optional quota status (`/limits` sources)
 
@@ -76,7 +79,7 @@ When a CLIProxyAPI/Codex or OpenCode Go source is configured, the worker require
 - Codex: a routable, live account with quota remaining in every window.
 - Go: no blocking rolling, weekly or monthly window in a fresh response.
 
-Missing, stale, unreadable or unknown status is not proof of a reset. With a reliable provider reset time, the worker waits for that time. Without either status or reset time, it uses the bounded retry schedule (15 min, 30 min, 1 h, 2 h, then 4 h, for at most seven days). A known reset farther than seven days is still honored.
+A fresh blocked status always wins, even over a reset time in the past. A missing, stale or unreadable status is never proof of a reset; when the failure itself carried a reliable reset time, the worker waits for that time instead. Without either status or reset time, it uses the bounded retry schedule (15 min, 30 min, 1 h, 2 h, then 4 h, for at most seven days). A known reset farther than seven days is still honored. Concurrent candidates share one in-flight read per source, and the observation is not cached beyond that pass. A Codex account counts only when its own status is a healthy label and its live quota windows all have room.
 
 If no usage checkout is available, the worker simply has no provider-status source; main-session quota errors with a reset time still work.
 
@@ -93,10 +96,13 @@ Useful flags:
 
 - `--usage <absolute-path>` — optional `opencode-usage` checkout.
 - `--state <absolute-path>` — queue directory (default `$XDG_STATE_HOME/opencode-goal-autoresume`).
-- `--interval <ms>` — check interval (default 30000). Do not lower this for production.
+- `--interval <ms>` — dispatch check interval (default 30000). Do not lower this for production.
+- `--catch-up-interval <ms>` — full historical catch-up interval (default 300000). The light dispatch pass never waits behind it.
 - `--quota-timeout <ms>` — bound for one collector read (default 2000).
 
-Stop with Ctrl-C or SIGTERM. The queue is durable; a stopped worker resumes the same queue on the next start.
+Stop with Ctrl-C or SIGTERM. The queue is durable; a stopped worker resumes the same queue on the next start, and a shutdown waits for an in-flight durable write.
+
+Only one worker may own the queue. The worker takes a kernel lease at `$XDG_STATE_HOME/opencode-goal-autoresume/worker.lock` with `/usr/bin/lockf -k -t 0`; the lock is released when the process exits, so there is no stale lock to clean up. The path is independent of `--state`, so a second manual run or a launchd start while another worker is alive logs `worker.already-running` and exits cleanly instead of resuming the same goal twice.
 
 ## 5. Install the LaunchAgent manually
 
@@ -114,6 +120,8 @@ node scripts/generate-launchagent.mjs \
 
 plutil -lint "$HOME/Library/LaunchAgents/com.opencode.goal-autoresume.plist"
 ```
+
+launchd does not inherit your shell environment. The worker still finds the OpenCode service and the usage checkout under the default roots (`~/.local/state`, `~/.config`). If either lives elsewhere, pass `--state-home` and/or `--config-home` so the plist sets `XDG_STATE_HOME` / `XDG_CONFIG_HOME`; `--state-home` also keeps discovery and the single-owner lease on the same root. The plist contains no credentials: the usage collectors read their own configured secret files, so copy those files to the account launchd runs as rather than putting secrets in the plist.
 
 Activate it only after reviewing the generated plist:
 
@@ -149,12 +157,15 @@ The worker writes one JSON object per line to stdout, which launchd redirects to
 Useful lines:
 
 - `recovery.queued` — `sessionID`, `goalID`, `pauseAt`, quota `source`, `notBefore`, `nextAt`.
-- `recovery.waiting-schedule`, `recovery.waiting-quota`, `recovery.waiting-readiness` — why a goal is not sent yet.
+- `recovery.waiting-schedule`, `recovery.waiting-quota`, `recovery.waiting-reset`, `recovery.waiting-readiness`, `recovery.waiting-hold` — why a goal is not sent yet.
 - `recovery.resume-intent`, `recovery.resume-accepted`, `recovery.resume-ambiguous` — command lifecycle.
-- `recovery.cancelled` — `archived`, `moved`, `cleared`, `replaced`, `pause-changed` or `finished`.
+- `recovery.intent-not-durable`, `recovery.durability-failed` — a disk write failed; no command is sent without a durable intent.
+- `recovery.expired` — the seven-day unknown-reset horizon was reached.
+- `recovery.cancelled` — `archived`, `deleted`, `progress`, `moved`, `cleared`, `replaced`, `pause-changed` or `finished`.
+- `worker.already-running` — another worker owns the lease.
 - `worker.open-code-unavailable`, `worker.reconnected` — service availability.
 
-The durable queue is `queue.json` in the state directory and contains only session ID, goal ID, pause timestamp, directory, reset/schedule fields, attempt state and an optional quota source. It never contains objectives, prompts or provider responses.
+The durable queue is `queue.json` in the state directory and contains only session ID, goal ID, pause timestamp, directory, reset/schedule fields, attempt state and an optional quota source. It never contains objectives, prompts or provider responses. In-memory correlation evidence for live events is bounded by count and age; nothing raw is written to disk.
 
 There are no system or external notifications.
 
@@ -166,3 +177,7 @@ There are no system or external notifications.
 - Manual user pauses, `/goal clear`, archived sessions, replacement goals and already-running sessions cancel pending work. OpenCode 2.4.2 has no compare-and-set resume command, so a small race remains between the final read and the command; per-session serialization and fresh reads reduce it but cannot remove it.
 - A confirmed ambiguous command is not retried immediately. The next scheduled check must find the same paused revision and an idle session.
 - All ready goals are dispatched concurrently in one check. One slow goal does not hold the others.
+- A staged session revert is treated as a user hold; the worker does not resume into it.
+- The durable write before a command is verified again immediately before the native POST, so an archive, manual pause, `/goal clear`, replacement, staged revert or a busy session that lands during that write wins. OpenCode 2.4.2 still has no compare-and-set resume, so a race after that last read remains and is documented rather than claimed solved.
+- A command timeout is never treated as a duplicate immediately: the next check re-reads the native goal and only repeats for the same paused revision and an idle session. If the server accepted the command, later observation sees `active`, then `complete`, and no second command is sent.
+- The queue keeps an unknown-reset series across immediate repeated refusals and restarts, ages it from the real first pause, and stops (with a tombstone) after seven days.
