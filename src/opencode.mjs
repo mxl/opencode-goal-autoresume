@@ -1,4 +1,5 @@
-import { readFile } from 'node:fs/promises'
+import { open } from 'node:fs/promises'
+import { constants } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
@@ -13,7 +14,13 @@ export class OpenCode {
     this.headers = password === undefined ? {} : { authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}` }
   }
   static async discover({ file = registrationPath(), fetch = globalThis.fetch } = {}) {
-    const info = JSON.parse(await readFile(file, 'utf8'))
+    const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW)
+    let info
+    try {
+      const stat = await handle.stat()
+      if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o077)) throw new Error('Unsafe service registration')
+      info = JSON.parse(await handle.readFile('utf8'))
+    } finally { await handle.close() }
     const client = new OpenCode({ ...info, fetch })
     const health = await client.request('/api/info')
     if (health.pid !== info.pid || health.version !== info.version || health.version !== '2.4.2') throw new Error('Incompatible or stale service registration')
@@ -25,7 +32,8 @@ export class OpenCode {
       for (const item of Array.isArray(value) ? value : [value]) url.searchParams.append(key, item)
     }
     const headers = { ...this.headers, ...(body === undefined ? {} : { 'content-type': 'application/json' }) }
-    const response = await this.fetch(url, { method, headers, ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal })
+    const timeout = AbortSignal.timeout(10_000)
+    const response = await this.fetch(url, { method, headers, ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: signal ? AbortSignal.any([signal, timeout]) : timeout, redirect: 'error' })
     if (!response.ok) throw new Error(`OpenCode HTTP ${response.status}`)
     if (response.status === 204) return
     return response.json()
@@ -36,12 +44,13 @@ export class OpenCode {
     if (!directory) throw new Error('Goal location is required')
     return (await this.request('/api/rpc/opencode.goal/get', { method: 'POST', query: { 'location[directory]': directory }, body: { input: { sessionID: id } } })).output
   }
-  async messages(id) { return this.request(`/api/session/${encodeURIComponent(id)}/message`, { query: { limit: '1', order: 'desc', type: 'assistant' } }) }
+  async sessions(cursor) { return this.request('/api/session', { query: cursor ? { cursor } : { archived: 'false', order: 'desc', limit: '100' } }) }
+  async messages(id) { return this.request(`/api/session/${encodeURIComponent(id)}/message`, { query: { limit: '10', order: 'desc' } }) }
   async resume(id) { return this.request(`/api/session/${encodeURIComponent(id)}/command`, { method: 'POST', body: { name: 'goal', text: 'resume' } }) }
   async *events({ signal } = {}) {
     const url = new URL('/api/event', this.url)
     for (const type of ['session.execution.failed', 'rpc.opencode.goal.changed']) url.searchParams.append('types', type)
-    const response = await this.fetch(url, { headers: this.headers, signal })
+    const response = await this.fetch(url, { headers: this.headers, signal, redirect: 'error' })
     if (!response.ok || !response.body) throw new Error(`OpenCode event HTTP ${response.status}`)
     const reader = response.body.getReader()
     const decoder = new TextDecoder()
