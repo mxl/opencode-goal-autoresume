@@ -115,7 +115,7 @@ test('a confirmed reviewer quota failure is sanitized and bound to the exact nat
 
   assert.deepEqual(f.calls.map(call => [call.model, call.occurredAt]), [[model, 1000]])
   assert.equal(f.calls[0].error.type, 'provider.quota')
-  assert.match(f.calls[0].error.message, /raw provider text/, 'the classifier may read the bounded body')
+  assert.match(f.calls[0].error.response.body, /raw provider text/, 'the classifier may read the bounded body')
 
   const persisted = JSON.stringify([...f.store])
   assert.doesNotMatch(persisted, /raw provider text|drop me|retryAfterMs/)
@@ -228,6 +228,39 @@ test('terminal SSE error frames inside HTTP 200 are classified without swallowin
   assert.equal(f.calls[0].error.type, 'rate_limit_error')
   assert.equal(f.calls[0].error.retryAfterMs, 10_000)
   assert.equal(await streamed.text(), body)
+})
+
+test('the pinned Chat Completions error frame keeps type and string code in one bounded body', async () => {
+  const f = await started()
+  await f.generate()
+  const frame = 'data: {"error":{"type":"insufficient_quota","code":"insufficient_quota","message":"Error during fallback to cliproxy/mock: {\\"error\\":{\\"type\\":\\"usage_limit_reached\\",\\"resets_in_seconds\\":1}}"}}\n\n'
+  await f.response(undefined, { response: new Response(frame, { status: 200, headers: { 'content-type': 'text/event-stream' } }) })
+  assert.equal(f.calls.length, 1)
+  const error = f.calls[0].error
+  assert.equal(error.type, 'insufficient_quota')
+  assert.equal(error.message, '', 'untrusted text is passed once, not duplicated')
+  assert.match(error.response.body, /"code":"insufficient_quota"/)
+  assert.match(error.response.body, /fallback to cliproxy\/mock/)
+  assert.equal(error.status, undefined, 'a 200 transport carries no error status')
+})
+
+test('a numeric error code is the HTTP status, a string code stays in the raw body', async () => {
+  const f = await started()
+  await f.generate()
+  const frame = 'data: {"error":{"message":"slow down","code":429}}\n\n'
+  await f.response(undefined, { response: new Response(frame, { status: 200, headers: { 'content-type': 'text/event-stream' } }) })
+  assert.equal(f.calls[0].error.status, 429)
+
+  const g = await started()
+  await g.generate()
+  await g.response(undefined, {
+    response: new Response('data: {"error":{"message":"blocked","code":"insufficient_quota"}}\n\n', {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    }),
+  })
+  assert.equal(g.calls[0].error.status, undefined)
+  assert.match(g.calls[0].error.response.body, /"code":"insufficient_quota"/)
 })
 
 test('a normal HTTP 200 SSE reviewer answer is success, not an error frame', async () => {

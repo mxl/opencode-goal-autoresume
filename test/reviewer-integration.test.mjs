@@ -56,6 +56,41 @@ test('the default plugin uses the shared ticket-02 classifier and stores only it
   assert.doesNotMatch(JSON.stringify([...store]), /Usage limit reached/)
 })
 
+test('the pinned fallback SSE frame through the real classifier yields the codex reset from its message', async () => {
+  const hooks = {}
+  const store = new Map()
+  let handlers
+  let goal = { id: 'g1', status: 'active', updatedAt: 990 }
+  const plugin = createReviewerPlugin({ clock: () => 1000 })
+  await plugin.setup({
+    session: { hook: async (name, callback) => { hooks[name] = callback } },
+    storage: { get: async key => store.get(key), set: async (key, value) => { store.set(key, value) }, remove: async key => { store.delete(key) } },
+    rpc: Object.assign(() => ({ get: async () => goal }), { register: async (definition, value) => { handlers = value } }),
+  })
+  await hooks.generate({
+    sessionID: 's1',
+    model: { providerID: 'litellm', modelID: 'reviewer-model' },
+    messages: [{ role: 'user', content: [{ type: 'text', text: REVIEWER_PREFIX }] }],
+  })
+  const frame = 'data: {"error":{"type":"insufficient_quota","code":"insufficient_quota","message":"Error during fallback to cliproxy/mock: {\\"error\\":{\\"type\\":\\"usage_limit_reached\\",\\"resets_in_seconds\\":1}}"}}\n\n'
+  await hooks['http.response']({
+    sessionID: 's1',
+    model: { providerID: 'litellm', modelID: 'reviewer-model' },
+    kind: 'generate',
+    response: new Response(frame, { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+  })
+  await plugin.whenIdle()
+  goal = { id: 'g1', status: 'paused', updatedAt: 1010, reason: REVIEWER_PAUSE_REASON }
+  assert.deepEqual(await handlers.get({ sessionID: 's1' }), {
+    goalID: 'g1',
+    pauseAt: 1010,
+    notBefore: 2000,
+    source: 'codex',
+    observedAt: 1000,
+  })
+  assert.doesNotMatch(JSON.stringify([...store]), /cliproxy|usage_limit_reached|insufficient_quota/)
+})
+
 test('the worker reader uses the authenticated V2 RPC and accepts only the bound pause', async () => {
   const record = { goalID: 'g1', pauseAt: 1010, notBefore: 5000, source: 'codex', observedAt: 1000 }
   const app = await service(({ path, query }) =>

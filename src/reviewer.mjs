@@ -200,7 +200,8 @@ function correlate(record, goal) {
 }
 
 // The goal plugin sends the judge prompt as the last user message through `ctx.session.generate`;
-// the host tags that request `kind: "generate"`.
+// the host tags that request `kind: "generate"`. The buffered generate path uses HTTP even when the
+// primary session runs over WebSocket, so only `http.response` is observed and no WS hook is needed.
 function isReviewer(event) {
   const last = event?.messages?.at(-1)
   if (!last || last.role !== 'user' || !Array.isArray(last.content)) return false
@@ -291,7 +292,12 @@ function withTimeout(promise, timeoutMs) {
   })
 }
 
-/** Compact allowlisted error for the shared classifier: no headers, no secrets, bounded body. */
+/**
+ * Compact allowlisted error for the shared classifier: no headers, no secrets, bounded body.
+ * Accepts the pinned Chat Completions error shape `{error: {message, code?, type?}}` both as a
+ * plain body and as a terminal SSE `data:` frame. A numeric `code` is the HTTP status; a string
+ * code stays available only through the raw JSON body the classifier reads.
+ */
 function structuralError({ status, body, streaming }, occurredAt) {
   const value = streaming ? terminalFrame(body) : parseJson(body)
   const raw = value?.error ?? value?.response?.error
@@ -299,15 +305,25 @@ function structuralError({ status, body, streaming }, occurredAt) {
     return status >= 400 ? { type: 'provider.http', message: '', status, response: { body } } : null
   }
   const retryAfterMs = resetHint({ ...raw, ...(value?.response ?? {}) }, occurredAt)
-  const reported = raw.status ?? value?.status ?? status
-  const code = Number(reported)
+  const code = httpStatus(raw.code, raw.status, value?.status, status >= 400 ? status : undefined)
   return {
     type: typeof raw.type === 'string' ? raw.type : 'provider.unknown',
-    message: typeof raw.message === 'string' ? raw.message : '',
-    ...(Number.isFinite(code) && code >= 100 && code <= 599 ? { status: code } : {}),
+    // One bounded copy of the untrusted error lives in `response.body`; the classifier reads it there.
+    // Keeping `message` empty stops the text being duplicated into its fallback section.
+    message: '',
+    ...(code === undefined ? {} : { status: code }),
     ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
-    response: { body },
+    response: { body: JSON.stringify(raw) },
   }
+}
+
+function httpStatus(...candidates) {
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'number' && typeof candidate !== 'string') continue
+    const value = Number(candidate)
+    if (Number.isFinite(value) && value >= 100 && value <= 599) return value
+  }
+  return undefined
 }
 
 function terminalFrame(body) {
