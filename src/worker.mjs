@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { OpenCode } from './opencode.mjs'
+import { createQuotaReadiness } from './quota-source.mjs'
 import { Recovery } from './recovery.mjs'
 import { createStore } from './store.mjs'
 
@@ -28,7 +29,8 @@ export async function main({ signal, ...options } = {}) {
   const initialize = async () => {
     initialized ??= (async () => {
       const client = await OpenCode.discover()
-      return new Recovery({ ...options, client, seed: await store.read(), write: entries => store.write(entries) })
+      const quota = options.quota ?? await createQuotaReadiness({ clock: options.clock })
+      return new Recovery({ ...options, client, quota, seed: await store.read(), write: entries => store.write(entries) })
     })()
     return initialized
   }

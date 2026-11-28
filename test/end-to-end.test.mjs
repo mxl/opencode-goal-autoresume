@@ -5,6 +5,7 @@ import { mkdtemp, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { OpenCode } from '../src/opencode.mjs'
+import { createQuotaReadiness } from '../src/quota-source.mjs'
 import { Recovery } from '../src/recovery.mjs'
 
 // A local V2-shaped service: auth, registered discovery, goal RPC, active map, command and SSE.
@@ -98,4 +99,41 @@ test('a payment failure or a mismatched pause sends no command', async () => {
     await stream.return().catch(() => {})
     await app.close()
   }
+})
+
+test('a mixed LiteLLM failure waits for fresh Codex quota even after its reset time', async t => {
+  const pausedAt = 1_000_000
+  const app = await service({ pausedAt, error: 'insufficient_quota. Fallback to cliproxy/atlas: {"type":"usage_limit_reached","reset_seconds":60}' })
+  t.after(app.close)
+  const client = await OpenCode.discover({ file: app.file })
+  const controller = new AbortController()
+  const stream = client.events({ signal: controller.signal })
+  t.after(async () => { controller.abort(); await stream.return().catch(() => {}) })
+
+  let now = pausedAt
+  let quotaRead = { ok: false }
+  const quota = await createQuotaReadiness({
+    config: { cliproxyapi: { enabled: true } }, clock: () => now,
+    collectors: { fetchClipProxy: async () => quotaRead },
+  })
+  const recovery = new Recovery({ client, quota, clock: () => now })
+  await stream.next()
+  app.trigger()
+  await recovery.event((await stream.next()).value)
+  await recovery.event((await stream.next()).value)
+  const live = { disabled: false, blocked: false, cooldowns: 0, source: 'live', usageLimited: false, windows: [{ left: 20 }] }
+
+  quotaRead = { ok: true, accounts: [{ ...live, observedAt: new Date(now).toISOString() }] }
+  await recovery.check()
+  assert.deepEqual(app.state.commands, [])
+  now = pausedAt + 180_000
+  await recovery.check()
+  assert.deepEqual(app.state.commands, [])
+  quotaRead = { ok: false }
+  await recovery.check()
+  assert.deepEqual(app.state.commands, [])
+  quotaRead = { ok: true, accounts: [{ ...live, observedAt: new Date(now).toISOString() }] }
+  await recovery.check()
+  assert.deepEqual(app.state.commands, [{ name: 'goal', text: 'resume' }])
+  assert.equal(app.state.goal.id, 'g1')
 })

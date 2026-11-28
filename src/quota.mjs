@@ -6,15 +6,15 @@ const TYPES = new Set(['provider.rate-limit', 'provider.go-limit', 'provider.fre
 
 function reset(text, error, occurredAt) {
   const times = []
-  const relative = Number(error?.retryAfterMs)
+  const relative = error?.retryAfterMs
   // A zero or negative delay is not a reset time: it must not cause an immediate retry loop.
-  if (error?.retryAfterMs != null && Number.isFinite(relative) && relative > 0 && Number.isFinite(occurredAt)) times.push(occurredAt + relative)
-  for (const match of text.matchAll(/\b(resets_at|reset_at|resets_in_seconds|reset_seconds|reset_after_seconds)\b["'\s:=]+(\d{4}-\d\d-\d\dT[\d:.+-]+Z?|[\d.]+)/gi)) {
+  if (Number.isFinite(relative) && relative > 0 && Number.isFinite(occurredAt) && Number.isFinite(occurredAt + relative)) times.push(occurredAt + relative)
+  for (const match of text.matchAll(/\b(resets_at|reset_at|resets_in_seconds|reset_seconds|reset_after_seconds)\b["'\s:=]+(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)|\d+(?:\.\d+)?(?:e[+-]?\d+)?)(?=$|[\s"',}\]])/gi)) {
     const key = match[1].toLowerCase(), value = match[2]
     const number = Number(value)
-    let at = key.endsWith('_at') ? (Number.isFinite(number) ? number * (number < 1e11 ? 1000 : 1) : Date.parse(value)) : occurredAt + number * 1000
-    const positive = key.endsWith('_at') ? number > 0 || !Number.isFinite(number) : number > 0
-    if (positive && Number.isFinite(at) && at > 0 && (!Number.isFinite(occurredAt) || key.endsWith('_at') || at > occurredAt)) times.push(at)
+    const absolute = key.endsWith('_at')
+    const at = absolute ? (Number.isNaN(number) ? Date.parse(value) : number * (number < 1e11 ? 1000 : 1)) : occurredAt + number * 1000
+    if ((number > 0 || (absolute && Number.isNaN(number))) && Number.isFinite(at) && at > 0 && (!Number.isFinite(occurredAt) || at > occurredAt)) times.push(at)
   }
   return times.length ? Math.max(...times) : null
 }
@@ -39,7 +39,7 @@ export function classifyError(error, model, occurredAt) {
   // A plain "429" or prose "rate limit" is not enough on its own. A status code qualifies only
   // alongside rate-limit wording and a bounded, trustworthy reset from the provider.
   const structured = Number(error.status) === 429 && /rate|throttl|limit/i.test(text) &&
-    typeof error.retryAfterMs === 'number' && Number.isFinite(error.retryAfterMs) && error.retryAfterMs >= 0
+    Number.isFinite(error.retryAfterMs) && error.retryAfterMs > 0
   if (!TYPES.has(error.type) && !CONFIRMED.test(text) && !structured) return null
   const provider = typeof model?.providerID === 'string' ? model.providerID : ''
   const id = typeof model?.modelID === 'string' ? model.modelID : typeof model?.id === 'string' ? model.id : ''
@@ -48,5 +48,7 @@ export function classifyError(error, model, occurredAt) {
 }
 
 export async function classify(event, context = {}) {
-  return classifyError(event?.data?.error, context.messages?.data?.[0]?.model, event?.created)
+  const messages = context.messages?.data
+  const assistant = Array.isArray(messages) ? messages.find(message => message?.type === 'assistant' && message.model) : undefined
+  return classifyError(event?.data?.error, assistant?.model, event?.created)
 }

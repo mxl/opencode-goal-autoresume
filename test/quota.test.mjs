@@ -52,7 +52,7 @@ test('random or hostile payloads stay bounded and produce only classification', 
 
 test('direct Codex model and Go errors retain their source', async () => {
   const model = { providerID: 'litellm', modelID: 'cliproxy/gpt-x' }
-  assert.deepEqual(await classify({ created: 1000, data: { error: { type: 'provider.rate-limit', message: 'rate limited' } } }, { messages: { data: [{ model }] } }), { notBefore: null, source: 'codex' })
+  assert.deepEqual(await classify({ created: 1000, data: { error: { type: 'provider.rate-limit', message: 'rate limited' } } }, { messages: { data: [{ type: 'idle' }, { type: 'assistant', model }] } }), { notBefore: null, source: 'codex' })
   assert.deepEqual(classifyError({ type: 'provider.rate-limit', message: 'limit' }, { providerID: 'opencode-go', modelID: 'x' }, 1000), { notBefore: null, source: 'go' })
 })
 
@@ -61,6 +61,10 @@ test('untrustworthy reset values do not become an immediate resume', () => {
   assert.deepEqual(classifyError({ type: 'provider.rate-limit', message: 'usage_limit_reached', response: { body: { resets_in_seconds: -5 } } }, {}, 1000), { notBefore: null })
   assert.deepEqual(classifyError({ type: 'provider.rate-limit', message: 'usage_limit_reached', response: { body: { resets_at: 'soon' } } }, {}, 1000), { notBefore: null })
   assert.deepEqual(classifyError({ type: 'provider.rate-limit', message: 'usage_limit_reached', response: { body: '{"resets_at":0}' } }, {}, 1000), { notBefore: null })
+  assert.deepEqual(classifyError({ type: 'provider.rate-limit', message: 'usage_limit_reached', response: { body: '{"resets_at":1}' } }, {}, 2000), { notBefore: null })
+  assert.deepEqual(classifyError({ type: 'provider.rate-limit', message: 'usage_limit_reached', response: { body: '{"resets_at":"1800000000junk"}' } }, {}, 1000), { notBefore: null })
+  assert.deepEqual(classifyError({ type: 'provider.rate-limit', message: 'usage_limit_reached', retryAfterMs: true }, {}, 1000), { notBefore: null })
+  assert.equal(classifyError({ status: 429, message: 'provider rate limit', retryAfterMs: 0 }, {}, 1000), null)
 })
 
 test('a JSON reset survives only as an escaped string body, as real LiteLLM responses carry it', () => {

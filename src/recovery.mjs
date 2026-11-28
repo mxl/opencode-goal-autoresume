@@ -5,8 +5,8 @@ const delays = [15, 30, 60, 120, 240].map(n => n * 60_000)
 const delay = n => delays[Math.min(n, delays.length - 1)]
 
 export class Recovery {
-  constructor({ client, classifier = defaultClassifier, evidence, readiness, clock = Date.now, seed = [], write = async () => {} }) {
-    Object.assign(this, { client, classifier, evidence, readiness, clock, write })
+  constructor({ client, classifier = defaultClassifier, evidence, readiness, quota, clock = Date.now, seed = [], write = async () => {} }) {
+    Object.assign(this, { client, classifier, evidence, readiness, quota, clock, write })
     this.entries = new Map(seed.map(e => [e.sessionID, { ...e }]))
     this.failures = new Map(); this.locks = new Set(); this.writes = Promise.resolve()
   }
@@ -53,9 +53,11 @@ export class Recovery {
       const previous = this.entries.get(id)
       if (previous?.goalID === goal.id && previous.pauseAt === goal.updatedAt) return
       const same = previous?.goalID === goal.id
-      const start = same ? previous.seriesAt : this.clock()
+      const now = this.clock()
+      const start = same ? previous.seriesAt : now
       const attempts = same ? previous.attempts ?? 0 : 0
-      this.entries.set(id, { sessionID: id, goalID: goal.id, pauseAt: goal.updatedAt, directory, notBefore: signal.notBefore, ...(signal.source === 'codex' || signal.source === 'go' ? { source: signal.source } : {}), seriesAt: start ?? this.clock(), attempts, nextAt: signal.notBefore ?? this.clock() + delay(attempts), state: 'waiting' })
+      const nextAt = signal.notBefore ?? (this.quota?.supported(signal.source) ? now : now + delay(attempts))
+      this.entries.set(id, { sessionID: id, goalID: goal.id, pauseAt: goal.updatedAt, directory, notBefore: signal.notBefore, ...(signal.source === 'codex' || signal.source === 'go' ? { source: signal.source } : {}), seriesAt: start ?? now, attempts, nextAt, state: 'waiting' })
       this.failures.delete(id)
       await this.persist()
     } catch { /* Unavailable evidence never authorizes a resume. */ }
@@ -80,9 +82,12 @@ export class Recovery {
     const current = () => this.entries.get(id) === entry
     const remove = async () => { if (current()) { this.entries.delete(id); await this.persist() } }
     try {
-      if (entry.notBefore === null && this.clock() >= (entry.seriesAt ?? this.clock()) + DAY7 && entry.state !== 'sent') return
+      const hasQuotaStatus = this.quota?.supported(entry.source)
+      if (!hasQuotaStatus && entry.notBefore === null && this.clock() >= (entry.seriesAt ?? this.clock()) + DAY7 && entry.state !== 'sent') return
       if (entry.state !== 'sent') {
-        const ready = this.readiness ? await this.readiness(entry) : null
+        const readiness = hasQuotaStatus ? this.quota.readiness : this.readiness
+        const ready = readiness ? await readiness(entry) : null
+        if (hasQuotaStatus && ready !== true) return
         if (ready === false || (this.readiness && ready !== true && (entry.notBefore === null || ready !== null))) return
         if (ready !== true && entry.notBefore !== null && this.clock() < entry.notBefore) return
       }

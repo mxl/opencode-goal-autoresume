@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { createQuotaReadiness } from '../src/quota-source.mjs'
 import { Recovery } from '../src/recovery.mjs'
 
 test('a confirmed failure resumes the same pause only after reset', async () => {
@@ -129,6 +130,26 @@ test('a route with a status API waits instead of blind backoff', async () => {
 test('fresh available status resumes a route without a reset time', async () => {
   const e = env({ entry: { source: 'go' }, options: { readiness: async () => true } })
   const r = new Recovery({ ...e.options, seed: [e.entry] })
+  await r.check()
+  assert.deepEqual(e.calls.map(c => c.id), ['s'])
+})
+
+test('a route with quota status and no reset date is checked immediately and after seven days', async () => {
+  const e = env()
+  const ready = { limited: false, left: 20 }
+  const weekly = { limited: true, left: 0 }
+  let checks = 0
+  const quota = await createQuotaReadiness({
+    config: { opencodeGo: { enabled: true } }, clock: e.options.clock,
+    collectors: { fetchGo: async () => { checks++; return { ok: true, rolling: ready, weekly, monthly: ready } } },
+  })
+  const r = new Recovery({ ...e.options, quota, classifier: async () => ({ source: 'go', notBefore: null }) })
+  await r.event({ type: 'session.execution.failed', created: e.now, data: { sessionID: 's', error: { message: 'limited' } } })
+  await r.check()
+  assert.equal(checks, 1)
+  assert.deepEqual(e.calls, [])
+  e.now += 8 * D
+  Object.assign(weekly, ready)
   await r.check()
   assert.deepEqual(e.calls.map(c => c.id), ['s'])
 })
