@@ -86,3 +86,138 @@ test('missing active map is not proof the session is idle', async () => {
   await recovery.check()
   assert.equal(sent, false)
 })
+
+test('unknown reset survives a restart and waits fifteen minutes', async () => {
+  let now = 1000, saved = [], calls = 0
+  const goal = { id: 'g', status: 'paused', updatedAt: 1001, reason: 'The session failed: limited' }
+  const client = { session: async () => ({ id: 's', location: { directory: '/p' }, time: {} }), goal: async () => goal, active: async () => ({}), resume: async () => { calls++ } }
+  const options = { client, clock: () => now, classifier: async () => ({ notBefore: null }), write: async entries => { saved = entries } }
+  await new Recovery(options).event({ type: 'session.execution.failed', created: 1000, data: { sessionID: 's', error: { message: 'limited' } } })
+  const restored = new Recovery({ ...options, seed: saved })
+  await restored.check(); assert.equal(calls, 0)
+  now += 15 * 60_000
+  await restored.check(); assert.equal(calls, 1)
+})
+
+const MIN = 60_000, H = 60 * MIN, D = 24 * H
+const page = (ids, cursor) => ({ data: ids.map(id => ({ id })), cursor: { next: cursor } })
+function env(overrides = {}) {
+  let now = 1_000_000
+  const goal = { id: 'g', status: 'paused', updatedAt: 999_000, reason: 'The session failed: limited' }
+  const calls = []
+  const base = {
+    session: async id => ({ id, location: { directory: '/p' }, time: {} }),
+    goal: async () => goal,
+    active: async () => ({}),
+    resume: async id => { calls.push({ id, at: now }) },
+    messages: async () => ({ data: [] }),
+  }
+  const client = { ...base, ...overrides.client }
+  const options = { client, clock: () => now, ...overrides.options }
+  const entry = { sessionID: 's', goalID: 'g', pauseAt: 999_000, directory: '/p', notBefore: null, ...overrides.entry }
+  return { calls, entry, options, goal, get now() { return now }, set now(v) { now = v } }
+}
+
+test('a route with a status API waits instead of blind backoff', async () => {
+  const e = env({ entry: { source: 'codex' }, options: { readiness: async () => null } })
+  const r = new Recovery({ ...e.options, seed: [e.entry] })
+  await r.check(); e.now += D
+  await r.check()
+  assert.deepEqual(e.calls, [])
+})
+
+test('fresh available status resumes a route without a reset time', async () => {
+  const e = env({ entry: { source: 'go' }, options: { readiness: async () => true } })
+  const r = new Recovery({ ...e.options, seed: [e.entry] })
+  await r.check()
+  assert.deepEqual(e.calls.map(c => c.id), ['s'])
+})
+
+test('known blocked status never resumes', async () => {
+  const e = env({ entry: { notBefore: 999_000 }, options: { readiness: async () => false } })
+  const r = new Recovery({ ...e.options, seed: [e.entry] })
+  e.now += 40 * D
+  await r.check()
+  assert.deepEqual(e.calls, [])
+})
+
+test('a reliable reset beyond seven days is still honoured', async () => {
+  const e = env({ options: { readiness: async () => null } })
+  const r = new Recovery({ ...e.options, seed: [{ ...e.entry, notBefore: e.now + 8 * D }] })
+  await r.check(); e.now += 7 * D
+  await r.check(); assert.deepEqual(e.calls, [])
+  e.now += D
+  await r.check(); assert.deepEqual(e.calls.map(c => c.id), ['s'])
+})
+
+test('unknown reset attempts stop after seven days and replay only once per wake', async () => {
+  const e = env()
+  const r = new Recovery({ ...e.options, seed: [{ ...e.entry, seriesAt: e.now, nextAt: e.now, attempts: 0 }] })
+  await r.check()
+  assert.equal(e.calls.length, 1)
+  const gap = e.calls[0].at
+  e.now += 10 * H
+  await r.check()
+  assert.equal(e.calls.length, 1)
+  assert.equal(e.calls[0].at, gap)
+  e.now = 1_000_000 + 7 * D
+  await r.check(); await r.check()
+  const after = e.calls.length
+  e.now += D
+  await r.check()
+  assert.equal(e.calls.length, after)
+})
+
+test('an ambiguous send is not repeated immediately and only for the same idle pause', async () => {
+  const e = env({ client: { resume: async () => { e.calls.push('s'); throw new Error('timeout') } } })
+  const r = new Recovery({ ...e.options, seed: [{ ...e.entry, seriesAt: e.now, nextAt: e.now }] })
+  await r.check(); assert.equal(e.calls.length, 1)
+  await r.check(); assert.equal(e.calls.length, 1)
+  e.now += 30 * MIN
+  await r.check(); assert.equal(e.calls.length, 2)
+})
+
+test('an accepted send followed by a new quota pause keeps the same series horizon', async () => {
+  const e = env({ options: { readiness: async () => true } })
+  const r = new Recovery({ ...e.options, seed: [{ ...e.entry, seriesAt: 1_000, attempts: 2, nextAt: e.now }] })
+  let saved = []
+  r.write = async entries => { saved = entries }
+  await r.check()
+  e.goal.status = 'active'; e.goal.updatedAt = 1_000_100
+  await r.check()
+  assert.equal(r.entries.get('s').seriesAt, 1_000)
+})
+
+test('a newer pause survives an older slow accepted send', async () => {
+  const e = env({ options: { readiness: async () => true, classifier: async () => ({ notBefore: null }) } })
+  let finish
+  e.options.client = { ...e.options.client, resume: async () => { await new Promise(r => { finish = r }) } }
+  const r = new Recovery({ ...e.options, seed: [{ ...e.entry, seriesAt: e.now, nextAt: e.now }] })
+  const slow = r.check()
+  await new Promise(res => setImmediate(res))
+  await r.event({ type: 'session.execution.failed', created: 1_000_500, data: { sessionID: 's', error: { message: 'limited' } } })
+  e.goal.updatedAt = 1_000_400
+  await r.event({ type: 'rpc.opencode.goal.changed', data: { sessionID: 's', goal: e.goal } })
+  finish()
+  await slow
+  const entry = r.entries.get('s')
+  assert.equal(entry.pauseAt, 1_000_400)
+})
+
+test('historical pauses are reconciled page by page and need exact evidence', async () => {
+  const e = env({ options: { classifier: async () => ({ notBefore: null }) } })
+  const messages = {
+    old: { data: [{ type: 'assistant', time: { completed: 10_000 }, error: { message: 'The session failed: limited' } }] },
+    user: { data: [{ type: 'assistant', time: { completed: 999_000 }, error: { message: 'Paused by user' } }] },
+    hit: { data: [{ type: 'assistant', time: { completed: 999_000 }, error: { message: 'limited' } }] },
+  }
+  const r = new Recovery({ ...e.options, seed: [], client: {
+    ...e.options.client,
+    sessions: async cursor => cursor ? page(['hit'], null) : page(['old', 'user'], 'p2'),
+    messages: async id => messages[id],
+    goal: async id => id === 'hit' ? e.goal : { ...e.goal, reason: 'Paused by the user' },
+  } })
+  await r.reconcile()
+  assert.deepEqual([...r.entries.keys()], ['hit'])
+  assert.equal(r.entries.get('hit').notBefore, null)
+})
