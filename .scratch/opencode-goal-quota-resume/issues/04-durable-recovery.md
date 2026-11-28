@@ -16,3 +16,8 @@
 
 - После слияния `e28ea76` в `integrate/goal-autoresume` (коммит `d50562d`) команда `node --test` прошла: 21 тест, без ошибок и пропусков.
 - На финальном ревью предстоит проверить очистку записей о завершённых сериях попыток: серии с неизвестным временем сброса перестают отправлять команды через семь дней, но их записи могут оставаться в очереди.
+
+- Final review re-verification (`6632bf4`): the open question about completed unknown-reset series is closed. Reaching seven days now stops the attempts and stores an `expired` tombstone, so a restart or a later reconciliation cannot re-age the same pause and grant a fresh seven days. A historical pause is aged from its real `goal.updatedAt`, so a pause first indexed days later does not get a new window. A live archive or deletion, and a real `session.step.ended`, cancel the record; a series survives immediate repeated refusals until real progress.
+- Historical evidence uses assistant-only message pages with the opaque cursor, bounded by the pause timestamp, so later manual chat does not hide an old failure and a read failure stays distinct from "no evidence". A cached failure from a different pause no longer suppresses the historical scan, and the in-memory failure cache is bounded by count and age.
+- The worker runs a light dispatch pass every `--interval` and the full catch-up every `--catch-up-interval`, independent of each other and of the SSE stream; shutdown waits for in-flight writes.
+- `OPENCODE_TEST_EXECUTABLE=$(command -v opencode) node --test`: 99 tests, 0 failures, 0 skipped. Documented remaining limitation: OpenCode 2.4.2 has no compare-and-set resume.
