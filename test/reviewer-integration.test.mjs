@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { OpenCode } from '../src/opencode.mjs'
-import { REVIEWER_PAUSE_REASON, createReviewerEvidence, createReviewerPlugin } from '../src/reviewer.mjs'
+import { REVIEWER_PAUSE_REASON, REVIEWER_PREFIX, createReviewerEvidence, createReviewerPlugin } from '../src/reviewer.mjs'
 
 // A V2-shaped service exposing just the plugin RPC the worker reader calls.
 async function service(handler) {
@@ -22,6 +22,39 @@ async function service(handler) {
   const client = new OpenCode({ url: `http://127.0.0.1:${server.address().port}`, password: 'pw' })
   return { client, requests, close: () => new Promise(resolve => { server.closeAllConnections(); server.close(resolve) }) }
 }
+
+test('the default plugin uses the shared ticket-02 classifier and stores only its normalized signal', async () => {
+  const hooks = {}
+  const store = new Map()
+  let handlers
+  let goal = { id: 'g1', status: 'active', updatedAt: 990 }
+  const plugin = createReviewerPlugin({ clock: () => 1000 })
+  await plugin.setup({
+    session: { hook: async (name, callback) => { hooks[name] = callback } },
+    storage: { get: async key => store.get(key), set: async (key, value) => { store.set(key, value) }, remove: async key => { store.delete(key) } },
+    rpc: Object.assign(() => ({ get: async () => goal }), { register: async (definition, value) => { handlers = value } }),
+  })
+  await hooks.generate({
+    sessionID: 's1',
+    model: { providerID: 'litellm', modelID: 'reviewer-model' },
+    messages: [{ role: 'user', content: [{ type: 'text', text: REVIEWER_PREFIX }] }],
+  })
+  await hooks['http.response']({
+    sessionID: 's1',
+    model: { providerID: 'litellm', modelID: 'reviewer-model' },
+    kind: 'generate',
+    response: new Response('{"error":{"type":"provider.rate-limit","message":"Usage limit reached","retryAfterMs":4000}}', { status: 429 }),
+  })
+  await plugin.whenIdle()
+  goal = { id: 'g1', status: 'paused', updatedAt: 1010, reason: REVIEWER_PAUSE_REASON }
+  assert.deepEqual(await handlers.get({ sessionID: 's1' }), {
+    goalID: 'g1',
+    pauseAt: 1010,
+    notBefore: 5000,
+    observedAt: 1000,
+  })
+  assert.doesNotMatch(JSON.stringify([...store]), /Usage limit reached/)
+})
 
 test('the worker reader uses the authenticated V2 RPC and accepts only the bound pause', async () => {
   const record = { goalID: 'g1', pauseAt: 1010, notBefore: 5000, source: 'codex', observedAt: 1000 }
