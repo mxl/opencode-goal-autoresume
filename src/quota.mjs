@@ -7,12 +7,14 @@ const TYPES = new Set(['provider.rate-limit', 'provider.go-limit', 'provider.fre
 function reset(text, error, occurredAt) {
   const times = []
   const relative = Number(error?.retryAfterMs)
-  if (error?.retryAfterMs != null && Number.isFinite(relative) && relative >= 0 && Number.isFinite(occurredAt)) times.push(occurredAt + relative)
+  // A zero or negative delay is not a reset time: it must not cause an immediate retry loop.
+  if (error?.retryAfterMs != null && Number.isFinite(relative) && relative > 0 && Number.isFinite(occurredAt)) times.push(occurredAt + relative)
   for (const match of text.matchAll(/\b(resets_at|reset_at|resets_in_seconds|reset_seconds|reset_after_seconds)\b["'\s:=]+(\d{4}-\d\d-\d\dT[\d:.+-]+Z?|[\d.]+)/gi)) {
     const key = match[1].toLowerCase(), value = match[2]
     const number = Number(value)
     let at = key.endsWith('_at') ? (Number.isFinite(number) ? number * (number < 1e11 ? 1000 : 1) : Date.parse(value)) : occurredAt + number * 1000
-    if (Number.isFinite(at) && at >= 0 && (key.endsWith('_at') || (Number.isFinite(occurredAt) && number >= 0))) times.push(at)
+    const positive = key.endsWith('_at') ? number > 0 || !Number.isFinite(number) : number > 0
+    if (positive && Number.isFinite(at) && at > 0 && (!Number.isFinite(occurredAt) || key.endsWith('_at') || at > occurredAt)) times.push(at)
   }
   return times.length ? Math.max(...times) : null
 }

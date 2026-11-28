@@ -55,3 +55,15 @@ test('direct Codex model and Go errors retain their source', async () => {
   assert.deepEqual(await classify({ created: 1000, data: { error: { type: 'provider.rate-limit', message: 'rate limited' } } }, { messages: { data: [{ model }] } }), { notBefore: null, source: 'codex' })
   assert.deepEqual(classifyError({ type: 'provider.rate-limit', message: 'limit' }, { providerID: 'opencode-go', modelID: 'x' }, 1000), { notBefore: null, source: 'go' })
 })
+
+test('untrustworthy reset values do not become an immediate resume', () => {
+  assert.deepEqual(classifyError({ type: 'provider.rate-limit', message: 'usage_limit_reached', response: { body: { resets_at: 0 } } }, {}, 1000), { notBefore: null })
+  assert.deepEqual(classifyError({ type: 'provider.rate-limit', message: 'usage_limit_reached', response: { body: { resets_in_seconds: -5 } } }, {}, 1000), { notBefore: null })
+  assert.deepEqual(classifyError({ type: 'provider.rate-limit', message: 'usage_limit_reached', response: { body: { resets_at: 'soon' } } }, {}, 1000), { notBefore: null })
+  assert.deepEqual(classifyError({ type: 'provider.rate-limit', message: 'usage_limit_reached', response: { body: '{"resets_at":0}' } }, {}, 1000), { notBefore: null })
+})
+
+test('a JSON reset survives only as an escaped string body, as real LiteLLM responses carry it', () => {
+  const body = JSON.stringify({ type: 'usage_limit_reached', resets_at: 1800000000 })
+  assert.deepEqual(classifyError({ type: 'provider.quota', message: 'usage_limit_reached', response: { body } }, {}, 1000), { notBefore: 1800000000000 })
+})
