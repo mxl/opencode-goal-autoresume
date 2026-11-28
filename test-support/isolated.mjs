@@ -1,7 +1,7 @@
 import { createServer } from 'node:http'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -353,7 +353,7 @@ export function createCollectors() {
   }
 }
 
-export async function waitFor(check, { label, timeout = 15_000, interval = 100, debug } = {}) {
+export async function waitFor(check, { label, timeout = 15_000, interval = 100 } = {}) {
   const deadline = Date.now() + timeout
   let last
   while (Date.now() < deadline) {
@@ -364,6 +364,5 @@ export async function waitFor(check, { label, timeout = 15_000, interval = 100, 
     await delay(interval)
   }
   const detail = last instanceof Error ? last.message : ''
-  const extra = debug ? ` ${JSON.stringify(await Promise.all(debug.map(async file => { try { return (await readFile(file, 'utf8')).slice(-400) } catch { return 'unreadable' } })))}` : ''
-  throw new Error(`Timed out waiting for ${label}${detail ? `: ${detail}` : ''}${extra}`)
+  throw new Error(`Timed out waiting for ${label}${detail ? `: ${detail}` : ''}`)
 }

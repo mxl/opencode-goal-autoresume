@@ -89,6 +89,20 @@ test('the single-owner lease excludes a second process and is released on holder
   }
 })
 
+test('an unsafe lease directory is refused instead of silently allowing a second owner', { skip: process.platform !== 'darwin' }, async () => {
+  const dir = await tempdir('goal-lease-unsafe-')
+  try {
+    const { chmod } = await import('node:fs/promises')
+    await chmod(dir, 0o755)
+    const holder = await acquireLease({ file: join(dir, 'worker.lock') })
+    assert.equal(holder.unavailable, 'unsafe-lease-directory')
+  } finally {
+    const { chmod } = await import('node:fs/promises')
+    await chmod(dir, 0o700)
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 test('the lease lives under the shared state root, not the queue override', () => {
   assert.equal(leasePath({ stateHome: '/state' }), join('/state', 'opencode-goal-autoresume', 'worker.lock'))
 })

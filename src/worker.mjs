@@ -142,8 +142,10 @@ export async function main({ signal, discover = OpenCode.discover, lease = true,
   if (lease) {
     holder = await acquireLease({ file: options.leaseFile })
     if (holder.unavailable) {
-      // Not an error: another instance already owns this machine's queue.
-      log('info', 'worker.already-running', { reason: holder.unavailable })
+      // Another live instance owning the queue is normal. Anything else is a real error, not a reason to
+      // run without mutual exclusion.
+      if (holder.unavailable === 'lease-held') log('info', 'worker.already-running', { reason: holder.unavailable })
+      else log('error', 'worker.lease-unavailable', { reason: holder.unavailable })
       return { reason: holder.unavailable }
     }
   }
@@ -233,9 +235,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     process.once('SIGINT', () => controller.abort())
     process.once('SIGTERM', () => controller.abort())
     const result = await main({ signal: controller.signal, ...options })
-    if (result?.reason === 'lease-held') {
-      // A second manual run or a launchd start while another worker owns the queue is a clean no-op.
-      process.exitCode = 0
-    }
+    // A second manual run or a launchd start while another worker owns the queue is a clean no-op;
+    // any other lease failure is reported as an error instead of running unprotected.
+    if (result?.reason && result.reason !== 'lease-held') process.exitCode = 1
   }
 }
