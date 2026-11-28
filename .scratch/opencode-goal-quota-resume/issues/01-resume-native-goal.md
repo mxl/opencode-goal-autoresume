@@ -16,3 +16,4 @@
 
 - `node --test`: 11 tests passed, including an authenticated local V2-shaped HTTP/SSE fake and injected clock. Real isolated OpenCode integration remains ticket 05.
 - Public downstream seams are documented in `README.md`; no service, provider or launchd configuration changed.
+- Integration verification: after fast-forwarding `integrate/goal-autoresume` to reviewed commit `8562dc3`, `node --test` passed all 11 tests (0 failures, 0 skipped). The checked criteria cover ticket 01's known-reset path; provider-specific checks, reviewer signals, and queue persistence are follow-up tickets.
