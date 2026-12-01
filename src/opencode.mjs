@@ -31,7 +31,7 @@ export class OpenCode {
     } finally { await handle.close() }
     const client = new OpenCode({ ...info, fetch })
     const health = await client.request('/api/info')
-    if (health.pid !== info.pid || health.version !== info.version || health.version !== '2.4.2') throw new Error('Incompatible or stale service registration')
+    if (!Number.isSafeInteger(info.pid) || info.pid <= 0 || health?.pid !== info.pid) throw new Error('Stale service registration')
     return client
   }
   async request(path, { method = 'GET', body, query, signal } = {}) {

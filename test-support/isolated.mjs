@@ -276,7 +276,7 @@ export function createCollectors() {
   try {
     await waitFor(async () => {
       info = await request('/api/info')
-      return info?.version === '2.4.2' && Number.isFinite(info.pid)
+      return Number.isSafeInteger(info?.pid) && info.pid > 0
     }, { label: 'OpenCode /api/info', timeout: 20_000, interval: 100 })
     registration = await fixtureRegistration(state, info, base)
     await waitFor(async () => {

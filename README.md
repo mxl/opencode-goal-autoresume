@@ -1,6 +1,6 @@
 # OpenCode goal autoresume
 
-A local macOS user process plus an OpenCode server plugin. Together they resume the native `/goal` in OpenCode V2 **2.4.2** after a provider quota pause, using the built-in `goal resume` command. The same session, goal ID, objective, model and LiteLLM route are kept.
+A local macOS user process plus an OpenCode server plugin. Together they resume the native `/goal` in OpenCode V2 after a provider quota pause, using the built-in `goal resume` command. The same session, goal ID, objective, model and LiteLLM route are kept.
 
 This repository intentionally contains **no automatic installer and no notification code**. Installation, plugin linking, usage-source configuration and launchd activation are manual actions.
 
@@ -15,13 +15,13 @@ This repository intentionally contains **no automatic installer and no notificat
 - `src/store.mjs` — private durable queue under the state directory.
 - `src/launchagent.mjs` + `scripts/generate-launchagent.mjs` — user LaunchAgent renderer. Rendering never installs or starts anything.
 
-The worker never starts, stops, reconfigures or upgrades OpenCode. It reads the private service registration, verifies `/api/info` PID/version, and talks only to that local service.
+The worker never starts, stops, reconfigures or upgrades OpenCode. It reads the private service registration, verifies the server PID via `/api/info`, and talks only to that local service.
 
 ## Requirements
 
 - macOS with launchd.
 - Node.js 20 or newer (`node --version`).
-- OpenCode V2 **2.4.2** running the shared local service. The worker rejects other versions and stale registrations.
+- OpenCode V2 running the shared local service with the native `/goal` API. Tested with **2.4.2** and **2.4.3**; the worker does not check the version number.
 - The service registration at `$XDG_STATE_HOME/opencode/service.json` (normally `~/.local/state/opencode/service.json`), owner-only mode.
 
 ## 1. Check out and test

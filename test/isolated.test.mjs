@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url'
 import { startIsolated, waitFor } from '../test-support/isolated.mjs'
 
 const executable = process.env.OPENCODE_TEST_EXECUTABLE
-const skip = executable ? false : 'set OPENCODE_TEST_EXECUTABLE to an OpenCode 2.4.2 binary to run the isolated acceptance test'
+const skip = executable ? false : 'set OPENCODE_TEST_EXECUTABLE to an OpenCode V2 binary to run the isolated acceptance test'
 
 const READY = ['E2E_PRE', 'E2E_MAIN_B', 'E2E_REVIEWER', 'E2E_CODEX']
 const CONTROLLED = ['E2E_ARCHIVE', 'E2E_CLEAR']
@@ -75,7 +75,7 @@ async function queue(file) {
   }
 }
 
-test('isolated OpenCode 2.4.2 resumes every ready native goal after the tested quota reset and restart', { skip }, async () => {
+test('isolated OpenCode resumes every ready native goal after the tested quota reset and restart', { skip }, async () => {
   const app = await startIsolated({ executable, behaviors: BEHAVIORS, repo })
   const workers = []
   const logFile = join(app.root, 'worker.log')

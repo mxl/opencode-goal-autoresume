@@ -1,6 +1,20 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { EVENT_TYPES, OpenCode } from '../src/opencode.mjs'
+
+test('discovery ignores version numbers but rejects a stale service PID', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'goal-discovery-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const file = join(directory, 'service.json')
+  await writeFile(file, JSON.stringify({ url: 'http://127.0.0.1:1234', pid: 123, version: '2.4.2' }), { mode: 0o600 })
+
+  const fetch = async () => Response.json({ pid: 123, version: '2.4.3' })
+  assert.ok(await OpenCode.discover({ file, fetch }))
+  await assert.rejects(OpenCode.discover({ file, fetch: async () => Response.json({ pid: 456 }) }), /Stale service registration/)
+})
 
 test('native V2 calls use authentication, explicit goal location and command', async () => {
   const requests = []
